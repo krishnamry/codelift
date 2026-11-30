@@ -1,6 +1,7 @@
 """Phase 4: Post-Graph Verification & Bounded Self-Healing."""
 
 import hashlib
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -96,13 +97,111 @@ def parse_pytest_coverage(output: str) -> dict[str, int]:
     return coverage_map
 
 
-def run_full_tests(exec_fn: Any) -> tuple[int, str, set[str], dict[str, int]]:
-    """Execute pytest with coverage in Docker container."""
-    cmd = ["/opt/venv-new/bin/pytest", "--cov=app", "--tb=short", "-q"]
+def parse_pytest_json_report(
+    report_path: Path,
+    baseline_failed_tests: Optional[set[str]] = None,
+) -> tuple[set[str], str]:
+    """Parse pytest-json-report file for exact failed nodeids and structured tracebacks."""
+    baseline = baseline_failed_tests or set()
+    failures: set[str] = set()
+    tracebacks: list[str] = []
+
+    data = json.loads(report_path.read_text(encoding="utf-8"))
+    for t in data.get("tests", []):
+        nodeid = t.get("nodeid", "")
+        if t.get("outcome") in ("failed", "error") and nodeid:
+            failures.add(nodeid)
+            if nodeid not in baseline:
+                for stage in ("setup", "call", "teardown"):
+                    stage_data = t.get(stage) or {}
+                    longrepr = stage_data.get("longrepr")
+                    if longrepr:
+                        tracebacks.append(f"=== {nodeid} ({stage}) ===\n{longrepr}")
+                    elif stage_data.get("crash"):
+                        tracebacks.append(f"=== {nodeid} ({stage}) ===\n{stage_data['crash']}")
+
+    for c in data.get("collectors", []):
+        if c.get("outcome") == "failed":
+            nodeid = c.get("nodeid", "collection_error")
+            failures.add(nodeid)
+            if nodeid not in baseline and c.get("longrepr"):
+                tracebacks.append(f"=== {nodeid} (collection) ===\n{c['longrepr']}")
+
+    return failures, "\n\n".join(tracebacks)
+
+
+def parse_coverage_json(cov_path: Path) -> dict[str, int]:
+    """Parse pytest-cov JSON report into per-file integer coverage percentages."""
+    data = json.loads(cov_path.read_text(encoding="utf-8"))
+    coverage_map: dict[str, int] = {}
+    for fp, info in data.get("files", {}).items():
+        rel_fp = fp.replace("/workspace/", "").lstrip("/")
+        pct = info.get("summary", {}).get("percent_covered")
+        if pct is not None:
+            coverage_map[rel_fp] = int(round(float(pct)))
+    return coverage_map
+
+
+def run_full_tests(
+    exec_fn: Any,
+    repo_root: Optional[Path] = None,
+    baseline_failed_tests: Optional[set[str]] = None,
+) -> tuple[int, str, set[str], dict[str, int]]:
+    """Execute pytest with pytest-json-report and JSON coverage in Docker container."""
+    report_rel = ".pytest_report.json"
+    cov_rel = ".cov.json"
+    cmd = [
+        "/opt/venv-new/bin/pytest",
+        "--json-report",
+        f"--json-report-file=/workspace/{report_rel}",
+        "--json-report-omit=keywords,log",
+        "--cov=app",
+        f"--cov-report=json:/workspace/{cov_rel}",
+        "--tb=short",
+        "-q",
+    ]
     exit_code, output = exec_fn(cmd)
-    failures = parse_pytest_failures(output)
-    coverage = parse_pytest_coverage(output)
-    return exit_code, output, failures, coverage
+
+    failures: set[str] = set()
+    structured_tb = ""
+    coverage: dict[str, int] = {}
+
+    if repo_root is not None:
+        report_path = repo_root / report_rel
+        cov_path = repo_root / cov_rel
+        if report_path.exists():
+            try:
+                failures, structured_tb = parse_pytest_json_report(
+                    report_path, baseline_failed_tests=baseline_failed_tests
+                )
+            except Exception:
+                failures = parse_pytest_failures(output)
+            finally:
+                try:
+                    report_path.unlink()
+                except Exception:
+                    pass
+        else:
+            failures = parse_pytest_failures(output)
+
+        if cov_path.exists():
+            try:
+                coverage = parse_coverage_json(cov_path)
+            except Exception:
+                coverage = parse_pytest_coverage(output)
+            finally:
+                try:
+                    cov_path.unlink()
+                except Exception:
+                    pass
+        else:
+            coverage = parse_pytest_coverage(output)
+    else:
+        failures = parse_pytest_failures(output)
+        coverage = parse_pytest_coverage(output)
+
+    tb_output = structured_tb if structured_tb else output
+    return exit_code, tb_output, failures, coverage
 
 
 def _assign_confidence(state: AgentState, coverage: dict[str, int]) -> None:
@@ -158,7 +257,9 @@ def run_phase4(
     repo_root = Path(base_dir) / state.repo_path
 
     # Step 1: Run full test suite post-migration
-    exit_code, output, failures, coverage = run_full_tests(exec_fn)
+    exit_code, output, failures, coverage = run_full_tests(
+        exec_fn, repo_root=repo_root, baseline_failed_tests=state.baseline_failed_tests
+    )
     new_failures = failures - state.baseline_failed_tests
 
     # If all tests pass (except baseline failures), mark batches verified
@@ -233,24 +334,27 @@ def run_phase4(
         )
         router.track(state, resp)
 
-        # Apply Search/Replace patches to targeted files
+        # Apply Search/Replace patches to targeted files (supports Tier A & Tier B)
         patches = SEARCH_REPLACE_PATTERN.findall(resp.content)
         modified_files = []
         for s_b, r_b in patches:
-            if s_b in caller_code:
-                s_ok, caller_code, _ = apply_search_replace_patch(caller_code, s_b, r_b)
-                if s_ok:
-                    (repo_root / caller_path).write_text(caller_code, encoding="utf-8")
-                    modified_files.append(caller_path)
-            elif s_b in callee_code:
-                s_ok, callee_code, _ = apply_search_replace_patch(callee_code, s_b, r_b)
-                if s_ok:
+            s_ok, new_caller, _ = apply_search_replace_patch(caller_code, s_b, r_b)
+            if s_ok:
+                caller_code = new_caller
+                (repo_root / caller_path).write_text(caller_code, encoding="utf-8")
+                modified_files.append(caller_path)
+            else:
+                s_ok2, new_callee, _ = apply_search_replace_patch(callee_code, s_b, r_b)
+                if s_ok2:
+                    callee_code = new_callee
                     (repo_root / callee_path).write_text(callee_code, encoding="utf-8")
                     modified_files.append(callee_path)
 
         # Run tests again to check regressions
         prev_failures_count = len(new_failures)
-        exit_code, output, failures, coverage = run_full_tests(exec_fn)
+        exit_code, output, failures, coverage = run_full_tests(
+            exec_fn, repo_root=repo_root, baseline_failed_tests=state.baseline_failed_tests
+        )
         current_new_failures = failures - state.baseline_failed_tests
 
         # Anti-Regression Rollback: If failures increased, roll back modified files

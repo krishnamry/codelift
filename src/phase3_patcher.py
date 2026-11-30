@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import textwrap
 from typing import Any, Optional
 import libcst as cst
 
@@ -62,16 +63,30 @@ Instructions:
 # -------------------------------------------------------------------------
 # Tier 1: Narrow Deterministic Codemod (LibCST)
 # -------------------------------------------------------------------------
-class DirectRenameTransformer(cst.CSTTransformer):
-    """Narrow LibCST transformer for direct 1-to-1 attribute renames under 60 lines."""
+def _get_root_receiver(node: cst.BaseExpression) -> str | None:
+    """Return the leftmost Name identifier of a dotted Attribute chain."""
+    curr = node
+    while isinstance(curr, cst.Attribute):
+        curr = curr.value
+    if isinstance(curr, cst.Name):
+        return curr.value
+    return None
 
-    def __init__(self, rename_map: dict[str, str]):
+
+class DirectRenameTransformer(cst.CSTTransformer):
+    """Narrow LibCST transformer for direct 1-to-1 attribute renames scoped to known aliases."""
+
+    def __init__(self, rename_map: dict[str, str], target_aliases: set[str] | None = None):
         self.rename_map = rename_map
+        self.target_aliases = target_aliases or {k.split(".")[0] for k in rename_map}
         self.transformed = False
 
     def leave_Attribute(
         self, original_node: cst.Attribute, updated_node: cst.Attribute
     ) -> cst.BaseExpression:
+        root_name = _get_root_receiver(original_node)
+        if root_name not in self.target_aliases:
+            return updated_node
         node_str = cst.Module([]).code_for_node(original_node)
         if node_str in self.rename_map:
             replacement_expr = cst.parse_expression(self.rename_map[node_str])
@@ -80,13 +95,17 @@ class DirectRenameTransformer(cst.CSTTransformer):
         return updated_node
 
 
-def apply_narrow_codemod(source_code: str, rename_map: dict[str, str]) -> tuple[bool, str]:
-    """Apply narrow LibCST codemod for direct symbol renames."""
+def apply_narrow_codemod(
+    source_code: str,
+    rename_map: dict[str, str],
+    target_aliases: set[str] | None = None,
+) -> tuple[bool, str]:
+    """Apply narrow LibCST codemod for direct symbol renames scoped to target aliases."""
     if not rename_map:
         return False, source_code
     try:
         cst_tree = cst.parse_module(source_code)
-        transformer = DirectRenameTransformer(rename_map)
+        transformer = DirectRenameTransformer(rename_map, target_aliases=target_aliases)
         modified_tree = cst_tree.visit(transformer)
         if transformer.transformed:
             return True, modified_tree.code
@@ -122,23 +141,22 @@ def apply_search_replace_patch(source_code: str, search_block: str, replace_bloc
 
     if len(match_indices) == 1:
         idx = match_indices[0]
-        # Preserve base indentation of first matched line
-        orig_indent = len(source_lines[idx]) - len(source_lines[idx].lstrip())
-        search_base_indent = len(search_lines[0]) - len(search_lines[0].lstrip())
-
-        reindented_replace = []
-        for r_line in replace_block.splitlines():
-            r_indent = len(r_line) - len(r_line.lstrip())
-            indent_delta = r_indent - search_base_indent
-            target_indent = max(0, orig_indent + indent_delta)
-            reindented_replace.append(" " * target_indent + r_line.lstrip())
+        # Preserve base indentation of first matched line + relative indentation via textwrap.dedent
+        orig_line = source_lines[idx]
+        base_indent = orig_line[: len(orig_line) - len(orig_line.lstrip())]
+        dedented = textwrap.dedent(replace_block).splitlines()
+        reindented_replace = [
+            (base_indent + line) if line.strip() else ""
+            for line in dedented
+        ]
 
         new_lines = (
             source_lines[:idx]
             + reindented_replace
             + source_lines[idx + len(search_lines):]
         )
-        return True, "\n".join(new_lines), "Tier B (whitespace-normalized match)"
+        trailing_nl = "\n" if source_code.endswith("\n") else ""
+        return True, "\n".join(new_lines) + trailing_nl, "Tier B (whitespace-normalized match)"
 
     if len(match_indices) == 0:
         return False, source_code, "Search block not found in source"
@@ -194,8 +212,24 @@ def patch_file(
         )
     )
 
-    # Attempt Tier 1: LibCST
-    transformed, new_code = apply_narrow_codemod(original_code, rename_map)
+    # Extract direct imported SDK names and detect complex aliasing (`import x as y`)
+    sdk_roots = {k.split(".")[0] for k in rename_map}
+    has_complex_alias = any(
+        " as " in imp and any(root in imp for root in sdk_roots)
+        for imp in ctx.imports
+    )
+    target_aliases = {
+        root for root in sdk_roots
+        if any(re.search(rf"\b{re.escape(root)}\b", imp) for imp in ctx.imports)
+    } or sdk_roots
+
+    # Attempt Tier 1: LibCST (skip to Tier 2 if complex aliasing is used)
+    if not has_complex_alias:
+        transformed, new_code = apply_narrow_codemod(
+            original_code, rename_map, target_aliases=target_aliases
+        )
+    else:
+        transformed, new_code = False, original_code
     if transformed and all_callsites_deterministic:
         # Validate syntax
         ast.parse(new_code)

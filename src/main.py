@@ -11,6 +11,7 @@ Coordinates 4-Phase Deterministic + Agentic migration workflow:
 
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 from typing import Optional
@@ -602,6 +603,37 @@ def render_audit_ui(
     console.print(report_panel)
 
 
+def ensure_clean_git_tree(repo_root: Path, console: Console) -> None:
+    """Dirty-Tree Guard: snapshot uncommitted changes before migration or git rollback."""
+    if not (repo_root / ".git").exists():
+        return
+    try:
+        res = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        if res.stdout.strip():
+            subprocess.run(["git", "add", "-A"], cwd=str(repo_root), check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "chore: pre-migration dirty-tree snapshot"],
+                cwd=str(repo_root),
+                check=True,
+                capture_output=True,
+            )
+            console.print(
+                Panel(
+                    "[yellow]⚠️ Uncommitted changes detected in target repo. Auto-committed temporary snapshot before migration.[/yellow]",
+                    title="[bold yellow]Dirty-Tree Guard[/bold yellow]",
+                    border_style="yellow",
+                )
+            )
+    except Exception:
+        pass
+
+
 @app.command()
 def main(
     repo_path: Path = typer.Option(
@@ -627,6 +659,11 @@ def main(
             "Loads state from .agent_cache/state_phase{from_phase - 1}.json."
         ),
     ),
+    no_cache: bool = typer.Option(
+        False,
+        "--no-cache",
+        help="Disable deterministic LLM disk cache (.agent_cache/llm_cache.json).",
+    ),
 ) -> None:
     """Execute the Hybrid Deterministic + Agentic API Migration Agent."""
     start_time = time.time()
@@ -637,6 +674,10 @@ def main(
     if from_phase is not None and from_phase not in (0, 1, 2, 3, 4):
         console.print("[bold red]Error:[/bold red] `--from-phase` must be an integer between 0 and 4.")
         raise typer.Exit(code=1)
+
+    # Dirty-Tree Guard before running migration or git checkout rollbacks
+    if from_phase is None or from_phase == 0:
+        ensure_clean_git_tree(resolved_repo_root, console)
 
     # Initialize Docker Sandbox with graceful fallback
     sandbox: Optional[DockerSandbox] = None
@@ -673,8 +714,11 @@ def main(
         docker_status=docker_status,
     )
 
-    # LLM Router initialization
-    router = LLMRouter()
+    # LLM Router initialization with deterministic disk cache
+    router = LLMRouter(
+        use_cache=not no_cache,
+        cache_path=base_dir / ".agent_cache" / "llm_cache.json",
+    )
     if not router.api_key:
         console.print(
             Panel(

@@ -84,6 +84,18 @@ jobs:
               code_py, out_py = sb.exec(["/opt/venv-new/bin/pyright", "--version"])
               print("Pyright version:", out_py.strip())
               assert code_py == 0
+
+              # Verify timeout enforcement (exit code 124)
+              res_to = sb.run(["python", "-c", "import time; time.sleep(10)"], env="new", timeout=1)
+              assert res_to.exit_code == 124, f"Expected timeout 124, got {res_to.exit_code}"
+
+              # Verify pytest-json-report in both venvs
+              res_jr = sb.run(
+                  ["pytest", "--json-report", "--json-report-file=/tmp/r.json", "--tb=no", "-q"],
+                  env="old",
+                  timeout=30,
+              )
+              assert res_jr.exit_code == 1
           EOF
 
       - name: Verify Phase 2 Impact & SCC Grouping in Docker

@@ -1,7 +1,9 @@
-"""Model Router and Token & Cost Tracker for Migration Agent."""
+"""Model Router, Deterministic Disk Cache, and Token & Cost Tracker."""
 
+import hashlib
 import json
 import os
+from pathlib import Path
 import time
 from typing import Any, Literal
 from pydantic import BaseModel
@@ -26,14 +28,47 @@ class LLMResponse(BaseModel):
     tokens_out: int
     cost_usd: float
     model: str
+    cached: bool = False
 
 
 class LLMRouter:
-    """Manages LLM invocations, model escalation, and cost tracking."""
+    """Manages LLM invocations, deterministic disk cache, model escalation, and cost tracking."""
 
-    def __init__(self, api_key: str | None = None, base_url: str = "https://openrouter.ai/api/v1"):
+    def __init__(
+        self,
+        api_key: str | None = None,
+        base_url: str = "https://openrouter.ai/api/v1",
+        use_cache: bool = True,
+        cache_path: Path | str = ".agent_cache/llm_cache.json",
+    ):
         self.api_key = api_key or os.getenv("OPENROUTER_API_KEY") or os.getenv("OPENAI_API_KEY")
         self.base_url = base_url
+        self.use_cache = use_cache
+        self.cache_path = Path(cache_path)
+        self._cache: dict[str, dict[str, Any]] = self._load_cache() if self.use_cache else {}
+
+    def _load_cache(self) -> dict[str, dict[str, Any]]:
+        if self.cache_path.exists():
+            try:
+                return json.loads(self.cache_path.read_text(encoding="utf-8"))
+            except Exception:
+                return {}
+        return {}
+
+    def _save_cache(self) -> None:
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self.cache_path.write_text(json.dumps(self._cache, indent=2), encoding="utf-8")
+
+    @staticmethod
+    def _make_cache_key(
+        model_tier: str,
+        prompt: str,
+        system_prompt: str | None,
+        json_mode: bool,
+    ) -> str:
+        raw = f"{model_tier}|{json_mode}|{system_prompt or ''}|{prompt}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return f"{model_tier}:{digest}"
 
     def complete(
         self,
@@ -45,7 +80,19 @@ class LLMRouter:
         temperature: float = 0.0,
         max_retries: int = 3,
     ) -> LLMResponse:
-        """Execute a completion using Flash or Pro model with retry logic."""
+        """Execute a completion using Flash or Pro model with deterministic disk cache and retry logic."""
+        cache_key = self._make_cache_key(model_tier, prompt, system_prompt, json_mode)
+        if self.use_cache and cache_key in self._cache:
+            entry = self._cache[cache_key]
+            return LLMResponse(
+                content=entry["content"],
+                tokens_in=0,
+                tokens_out=0,
+                cost_usd=0.0,
+                model=entry.get("model", PRO_MODEL if model_tier == "pro" else FLASH_MODEL),
+                cached=True,
+            )
+
         if not self.api_key:
             raise ValueError("No API key configured for LLM. Please set OPENROUTER_API_KEY.")
 
@@ -94,13 +141,21 @@ class LLMRouter:
                         rates = PRICING.get(model, PRICING[FLASH_MODEL])
                         cost = (tokens_in * rates["input"]) + (tokens_out * rates["output"])
 
-                    return LLMResponse(
+                    result = LLMResponse(
                         content=content.strip(),
                         tokens_in=tokens_in,
                         tokens_out=tokens_out,
                         cost_usd=float(cost),
                         model=model,
+                        cached=False,
                     )
+                    if self.use_cache:
+                        self._cache[cache_key] = {
+                            "content": result.content,
+                            "model": result.model,
+                        }
+                        self._save_cache()
+                    return result
                 else:
                     last_err = f"HTTP {resp.status_code}: {resp.text}"
                     time.sleep(2 ** attempt)

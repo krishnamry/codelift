@@ -16,6 +16,19 @@ from src.state import (
 )
 
 
+def ensure_pyright_config(repo_path: Path | str) -> Path:
+    """Ensure a minimal pyrightconfig.json pointing to /opt/venv-new with basic mode."""
+    cfg_path = Path(repo_path) / "pyrightconfig.json"
+    if not cfg_path.exists():
+        config = {
+            "pythonPath": "/opt/venv-new/bin/python",
+            "typeCheckingMode": "basic",
+            "exclude": ["**/__pycache__", ".pytest_cache", ".venv"],
+        }
+        cfg_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    return cfg_path
+
+
 def run_pyright_oracle(
     repo_path: Path | str,
     exec_fn: Optional[Any] = None,
@@ -24,6 +37,7 @@ def run_pyright_oracle(
     if exec_fn is None:
         return {}
 
+    ensure_pyright_config(repo_path)
     cmd = [
         "/opt/venv-new/bin/pyright",
         "--pythonpath",
@@ -193,21 +207,39 @@ def analyze_file(
 
     visitor.visit(tree)
 
-    # Attach pyright diagnostics overlapping with call sites
+    # Deduplicate call sites by (file_path, enclosing_scope, start_line, end_line)
+    deduped: dict[tuple[str, str, int, int], CallSite] = {}
     for cs in visitor.call_sites:
+        key = (cs.file_path, cs.enclosing_scope, cs.start_line, cs.end_line)
+        if key not in deduped:
+            deduped[key] = cs
+        else:
+            existing = deduped[key]
+            symbols = list(dict.fromkeys(existing.symbol.split(", ") + [cs.symbol]))
+            existing.symbol = ", ".join(symbols)
+            existing.matched_rule_ids = sorted(
+                set(existing.matched_rule_ids) | set(cs.matched_rule_ids)
+            )
+
+    deduped_sites = list(deduped.values())
+
+    # Attach pyright diagnostics overlapping with deduplicated scopes
+    for cs in deduped_sites:
         overlapping = []
         for diag in diagnostics:
             # Pyright lines are 0-indexed
             diag_line = diag.get("range", {}).get("start", {}).get("line", -1) + 1
             if cs.start_line <= diag_line <= cs.end_line:
-                overlapping.append(diag.get("message", ""))
+                msg = diag.get("message", "")
+                if msg and msg not in overlapping:
+                    overlapping.append(msg)
         cs.pyright_errors = overlapping
 
     return FileContext(
         file_path=rel_path,
         imports=visitor.imports,
         module_globals=visitor.module_globals,
-        call_sites=visitor.call_sites,
+        call_sites=deduped_sites,
     )
 
 
