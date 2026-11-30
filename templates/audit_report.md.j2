@@ -16,7 +16,7 @@
 | **Regressions Introduced** | **`{{ scorecard.regressions }}`** |
 | **Baseline Pre-Existing Failures Ignored** | `{{ scorecard.baseline_ignored }}` |
 | **Total LLM Tokens** | `{{ scorecard.total_tokens_in }}` in / `{{ scorecard.total_tokens_out }}` out |
-| **Total Cost** | **${{ "%.5f"|format(scorecard.total_cost_usd) }}** |
+| **Total Cost (fallback is estimated)** | **${{ "%.5f"|format(scorecard.total_cost_usd) }}** |
 | **Wall-Clock Execution Time** | `{{ "%.2f"|format(scorecard.elapsed_seconds) }}s` |
 
 ---
@@ -26,13 +26,13 @@
 | File Batch | Patch Method | Retries | Confidence Score | Audit Notes / Review Reasons |
 | :--- | :---: | :---: | :---: | :--- |
 {% for row in file_risk_rows %}
-| `{{ row.files }}` | `{{ row.patch_method }}` | `{{ row.retries }}` | {{ row.confidence_badge }} | {{ row.review_reasons }} |
+| `{{ row.files|replace("|", "\\|") }}` | `{{ row.patch_method|replace("|", "\\|") }}` | `{{ row.retries }}` | {{ row.confidence_badge }} | {{ row.review_reasons|replace("|", "\\|") }} |
 {% endfor %}
 
 ---
 
 ## 3. Unified Git Diff (`pre-migration-baseline..HEAD`)
 
-```diff
+{{ diff_fence }}diff
 {{ unified_diff }}
-```
+{{ diff_fence }}

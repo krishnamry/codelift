@@ -2,7 +2,9 @@
 
 import ast
 import json
+import logging
 from pathlib import Path
+import re
 from typing import Any, Optional
 import networkx as nx
 
@@ -14,6 +16,8 @@ from src.state import (
     MigrationRule,
     save_checkpoint,
 )
+
+logger = logging.getLogger(__name__)
 
 
 def run_pyright_oracle(
@@ -37,16 +41,18 @@ def run_pyright_oracle(
     try:
         # Pyright may print some banners; locate JSON object start
         json_start = output.find("{")
-        if json_start != -1:
-            data = json.loads(output[json_start:])
-            general = data.get("generalDiagnostics", [])
-            for diag in general:
-                file_path = diag.get("file", "")
-                # Normalize file path relative to repo or workspace
-                rel_path = file_path.replace("/workspace/", "").lstrip("/")
-                diagnostics_by_file.setdefault(rel_path, []).append(diag)
-    except Exception:
-        pass
+        if json_start == -1:
+            logger.warning("Pyright output did not contain JSON (exit code %s).", exit_code)
+            return diagnostics_by_file
+        data, _ = json.JSONDecoder().raw_decode(output[json_start:])
+        general = data.get("generalDiagnostics", [])
+        for diag in general:
+            file_path = diag.get("file", "")
+            # Normalize file path relative to repo or workspace
+            rel_path = file_path.replace("/workspace/", "").lstrip("/")
+            diagnostics_by_file.setdefault(rel_path, []).append(diag)
+    except Exception as exc:
+        logger.warning("Failed to parse Pyright output (exit code %s): %s", exit_code, exc)
 
     return diagnostics_by_file
 
@@ -76,6 +82,13 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
         self.module_globals: list[str] = []
         self.call_sites: list[CallSite] = []
         self.scope_stack: list[tuple[str, int, int]] = []  # (name, start_line, end_line)
+        self.matched_sdk_scopes: set[tuple[str, int, int]] = set()
+        self.pending_subscripts: list[tuple[tuple[str, int, int], CallSite]] = []
+
+    def _current_scope_key(self) -> tuple[str, int, int]:
+        if self.scope_stack:
+            return self.scope_stack[-1]
+        return ("<module>", 0, len(self.lines))
 
     def visit_Import(self, node: ast.Import) -> None:
         stmt = ast.get_source_segment(self.source_code, node) or f"import {node.names[0].name}"
@@ -118,15 +131,16 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
     def _check_symbol_match(self, symbol_name: str, node: ast.AST) -> None:
         """Check if symbol_name matches any MigrationRule target_symbol."""
         matched_rule_ids = []
+        symbol_parts = symbol_name.split(".")
+        symbol_prefix = self.import_aliases.get(symbol_parts[0], symbol_parts[0])
+        resolved_symbol = ".".join([symbol_prefix, *symbol_parts[1:]])
         for r in self.rules:
             target = r.target_symbol
-            # Match directly or via alias
-            if symbol_name == target or symbol_name.endswith(f".{target}"):
-                matched_rule_ids.append(r.rule_id)
-            elif target in symbol_name:
+            if resolved_symbol == target or resolved_symbol.startswith(f"{target}."):
                 matched_rule_ids.append(r.rule_id)
 
         if matched_rule_ids:
+            self.matched_sdk_scopes.add(self._current_scope_key())
             if self.scope_stack:
                 scope_name, start_line, end_line = self.scope_stack[-1]
             else:
@@ -150,6 +164,41 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
                     matched_rule_ids=list(set(matched_rule_ids)),
                 )
             )
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            key = node.slice.value
+            matched_rule_ids = [
+                rule.rule_id
+                for rule in self.rules
+                if rule.change_type == "return_type_change"
+                and key in re.findall(r"""['"]([^'"]+)['"]""", rule.old_pattern)
+            ]
+            if matched_rule_ids:
+                scope_key = self._current_scope_key()
+                if self.scope_stack:
+                    scope_name, start_line, end_line = self.scope_stack[-1]
+                else:
+                    scope_name = "<module>"
+                    start_line = node.lineno
+                    end_line = getattr(node, "end_lineno", node.lineno)
+                self.pending_subscripts.append(
+                    (
+                        scope_key,
+                        CallSite(
+                            file_path=self.file_path,
+                            symbol=ast.get_source_segment(self.source_code, node) or "",
+                            enclosing_scope=scope_name,
+                            start_line=start_line,
+                            end_line=end_line,
+                            source_snippet="\n".join(
+                                self.lines[max(0, start_line - 1):min(len(self.lines), end_line)]
+                            ),
+                            matched_rule_ids=matched_rule_ids,
+                        ),
+                    )
+                )
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         func_name = _get_node_attribute_name(node.func)
@@ -192,6 +241,11 @@ def analyze_file(
                 visitor.module_globals.append(seg.strip())
 
     visitor.visit(tree)
+    visitor.call_sites.extend(
+        site
+        for scope_key, site in visitor.pending_subscripts
+        if scope_key in visitor.matched_sdk_scopes
+    )
 
     # Attach pyright diagnostics overlapping with call sites
     for cs in visitor.call_sites:
@@ -223,9 +277,11 @@ def build_dependency_graph(repo_root: Path, file_paths: list[str]) -> nx.DiGraph
         p = Path(fp)
         # e.g. app/services.py -> app.services
         dotted = ".".join(p.with_suffix("").parts)
+        if p.name == "__init__.py":
+            dotted = ".".join(p.parent.parts)
         module_to_file[dotted] = fp
         if dotted.startswith("app."):
-            module_to_file[dotted.replace("app.", "")] = fp
+            module_to_file[dotted.removeprefix("app.")] = fp
 
     for fp in file_paths:
         full_path = repo_root / fp
@@ -234,19 +290,29 @@ def build_dependency_graph(repo_root: Path, file_paths: list[str]) -> nx.DiGraph
         try:
             tree = ast.parse(full_path.read_text(encoding="utf-8"))
             for node in ast.walk(tree):
-                imported_mod = None
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        imported_mod = alias.name
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    imported_mod = node.module
+                        target_file = module_to_file.get(alias.name)
+                        if target_file and target_file != fp:
+                            G.add_edge(fp, target_file)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level:
+                        package_parts = list(Path(fp).with_suffix("").parts)
+                        package_parts.pop()
+                        if node.level > 1:
+                            package_parts = package_parts[:-(node.level - 1)]
+                        imported_parts = node.module.split(".") if node.module else []
+                        imported_mod = ".".join(package_parts + imported_parts)
+                    else:
+                        imported_mod = node.module or ""
 
-                if imported_mod:
-                    target_file = module_to_file.get(imported_mod)
-                    if target_file and target_file != fp:
-                        G.add_edge(fp, target_file)
-        except Exception:
-            pass
+                    for alias in node.names:
+                        submodule = f"{imported_mod}.{alias.name}" if imported_mod else alias.name
+                        target_file = module_to_file.get(submodule) or module_to_file.get(imported_mod)
+                        if target_file and target_file != fp:
+                            G.add_edge(fp, target_file)
+        except Exception as exc:
+            logger.warning("Failed to build dependency edges from %s: %s", fp, exc)
 
     return G
 

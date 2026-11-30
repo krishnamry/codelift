@@ -1,16 +1,22 @@
 """Phase 4: Post-Graph Verification & Bounded Self-Healing."""
 
 import hashlib
+import logging
+import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any, Optional
 
 from src.llm import LLMRouter
+from src.phase2_impact import build_dependency_graph
 from src.phase3_patcher import apply_search_replace_patch, SEARCH_REPLACE_PATTERN
 from src.state import AgentState, FileBatch, save_checkpoint
 
+logger = logging.getLogger(__name__)
+
 MAX_RETRIES = 3
+MAX_TRACEBACK_LINES_PER_TEST = int(os.getenv("CODELIFT_MAX_TRACEBACK_LINES_PER_TEST", "80"))
 
 SELF_HEALING_SYSTEM_PROMPT = """You are a senior debugging engineer fixing integration test failures post-SDK migration.
 You will be provided with failing test tracebacks, along with the source code of both caller and callee modules.
@@ -60,6 +66,26 @@ def compute_error_hash(tb: str) -> str:
     """Compute SHA-256 hash of normalized error message."""
     norm = normalize_traceback(tb)
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _truncate_traceback(tb: str, max_lines: int = MAX_TRACEBACK_LINES_PER_TEST) -> str:
+    if max_lines < 1:
+        raise ValueError("max_lines must be positive")
+
+    lines = tb.splitlines()
+    test_starts = [
+        index
+        for index, line in enumerate(lines)
+        if re.match(r"^_{3,}.*_{3,}\s*$", line)
+    ]
+    if not test_starts:
+        return "\n".join(lines[-max_lines:])
+
+    truncated = lines[:test_starts[0]][-max_lines:]
+    for index, start in enumerate(test_starts):
+        end = test_starts[index + 1] if index + 1 < len(test_starts) else len(lines)
+        truncated.extend(lines[start:end][-max_lines:])
+    return "\n".join(truncated)
 
 
 def parse_pytest_failures(output: str) -> set[str]:
@@ -141,7 +167,7 @@ def _assign_confidence(state: AgentState, coverage: dict[str, int]) -> None:
 
         if batch.review_reasons:
             batch.confidence = "NEEDS REVIEW"
-        elif batch.patch_method in ("codemod", "llm", "hybrid", None):
+        else:
             batch.confidence = "HIGH CONFIDENCE"
 
 
@@ -164,12 +190,16 @@ def run_phase4(
     # If all tests pass (except baseline failures), mark batches verified
     if not new_failures:
         for batch in state.batches:
-            batch.status = "verified"
+            if batch.status == "type_checked":
+                batch.status = "verified"
+            else:
+                batch.review_reasons.append("Batch did not pass the Phase 3 type gate.")
         _assign_confidence(state, coverage)
         save_checkpoint(state, 4, base_dir=base_dir)
         return state
 
     # Step 2: Bounded Self-Healing Loop
+    seen_error_hashes = set()
     for retry_idx in range(MAX_RETRIES):
         if not new_failures:
             break
@@ -179,12 +209,12 @@ def run_phase4(
 
         # Target batch containing the failing files
         failing_file = None
+        traceback_files = []
         for line in output.splitlines():
-            if "/workspace/app/" in line:
-                match = re.search(r"/workspace/(app/[a-zA-Z0-9_\.]+\.py)", line)
-                if match:
-                    failing_file = match.group(1)
-                    break
+            match = re.search(r"""File ["'](?:/workspace/)?(app/[a-zA-Z0-9_./-]+\.py)["']""", line)
+            if match:
+                failing_file = match.group(1)
+                traceback_files.append(failing_file)
 
         if not failing_file and state.batches:
             failing_file = state.batches[0].files[0]
@@ -197,12 +227,16 @@ def run_phase4(
         if not target_batch and state.batches:
             target_batch = state.batches[0]
 
+        if target_batch is None:
+            break
+
         # Loop Breaker Check: abort if error hash repeated
-        if err_hash in target_batch.error_hashes:
+        if err_hash in seen_error_hashes:
             target_batch.status = "failed"
             target_batch.review_reasons.append("Self-healing loop broken: identical error hash repeated")
             break
 
+        seen_error_hashes.add(err_hash)
         target_batch.error_hashes.append(err_hash)
         target_batch.retries += 1
 
@@ -211,13 +245,35 @@ def run_phase4(
 
         # Pack caller and callee scopes
         caller_path = failing_file or "app/services.py"
-        callee_path = "app/client.py" if caller_path != "app/client.py" else "app/utils.py"
+        callee_path = next(
+            (path for path in reversed(traceback_files) if path != caller_path),
+            None,
+        )
+        if callee_path is None:
+            file_paths = sorted(
+                {file_path for batch in state.batches for file_path in batch.files}
+                | set(state.file_contexts)
+            )
+            dependency_graph = build_dependency_graph(repo_root, file_paths)
+            callee_path = next(
+                (
+                    path
+                    for path in dependency_graph.successors(caller_path)
+                    if state.file_contexts.get(path)
+                    and state.file_contexts[path].call_sites
+                ),
+                "",
+            )
 
         caller_code = (repo_root / caller_path).read_text(encoding="utf-8") if (repo_root / caller_path).exists() else ""
-        callee_code = (repo_root / callee_path).read_text(encoding="utf-8") if (repo_root / callee_path).exists() else ""
+        callee_code = (
+            (repo_root / callee_path).read_text(encoding="utf-8")
+            if callee_path and (repo_root / callee_path).exists()
+            else ""
+        )
 
         heal_prompt = SELF_HEALING_USER_PROMPT.format(
-            traceback=output,
+            traceback=_truncate_traceback(output),
             caller_path=caller_path,
             caller_code=caller_code,
             callee_path=callee_path,
@@ -237,24 +293,29 @@ def run_phase4(
         patches = SEARCH_REPLACE_PATTERN.findall(resp.content)
         modified_files = []
         for s_b, r_b in patches:
-            if s_b in caller_code:
+            matches_caller = s_b in caller_code
+            matches_callee = bool(callee_code) and s_b in callee_code
+            if matches_caller and matches_callee:
+                target_batch.review_reasons.append(
+                    "Skipped ambiguous self-healing patch that matches both caller and callee."
+                )
+            elif matches_caller:
                 s_ok, caller_code, _ = apply_search_replace_patch(caller_code, s_b, r_b)
                 if s_ok:
                     (repo_root / caller_path).write_text(caller_code, encoding="utf-8")
                     modified_files.append(caller_path)
-            elif s_b in callee_code:
+            elif matches_callee:
                 s_ok, callee_code, _ = apply_search_replace_patch(callee_code, s_b, r_b)
                 if s_ok:
                     (repo_root / callee_path).write_text(callee_code, encoding="utf-8")
                     modified_files.append(callee_path)
 
         # Run tests again to check regressions
-        prev_failures_count = len(new_failures)
         exit_code, output, failures, coverage = run_full_tests(exec_fn)
         current_new_failures = failures - state.baseline_failed_tests
 
         # Anti-Regression Rollback: If failures increased, roll back modified files
-        if len(current_new_failures) > prev_failures_count and modified_files:
+        if not current_new_failures < new_failures and modified_files:
             try:
                 subprocess.run(
                     ["git", "checkout", "--"] + modified_files,
@@ -266,10 +327,13 @@ def run_phase4(
                     f"Rollback triggered: retry {target_batch.retries} introduced regression"
                 )
             except Exception:
-                pass
+                logger.exception(
+                    "Failed to roll back self-healing changes for batch %s.",
+                    target_batch.batch_id,
+                )
         else:
             new_failures = current_new_failures
-            if modified_files:
+            if modified_files and os.getenv("CODELIFT_AUTO_COMMIT") == "1":
                 try:
                     subprocess.run(
                         ["git", "add"] + modified_files,
@@ -284,15 +348,29 @@ def run_phase4(
                         capture_output=True,
                     )
                 except Exception:
-                    pass
+                    logger.exception("Automatic commit failed for Phase 4 self-healing batch %s.", target_batch.batch_id)
+            elif modified_files:
+                logger.warning(
+                    "Automatic commit skipped for Phase 4 self-healing batch %s; "
+                    "set CODELIFT_AUTO_COMMIT=1 to enable.",
+                    target_batch.batch_id,
+                )
             if not new_failures:
                 for b in state.batches:
-                    b.status = "verified"
+                    if b.status == "type_checked":
+                        b.status = "verified"
+                    else:
+                        b.review_reasons.append("Batch did not pass the Phase 3 type gate.")
                 break
 
     if new_failures:
+        failing_files = {
+            match.group(1)
+            for line in output.splitlines()
+            if (match := re.search(r"""File ["'](?:/workspace/)?(app/[a-zA-Z0-9_./-]+\.py)["']""", line))
+        }
         for b in state.batches:
-            if b.status != "verified":
+            if any(file_path in b.files for file_path in failing_files):
                 b.status = "failed"
 
     _assign_confidence(state, coverage)

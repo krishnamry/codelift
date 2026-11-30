@@ -41,7 +41,7 @@ from src.phase3_patcher import run_phase3
 from src.phase4_verify import run_phase4
 from src.report import compute_scorecard, render_audit_report
 from src.sandbox import DockerSandbox, capture_baseline
-from src.state import AgentState, load_checkpoint, save_checkpoint
+from src.state import AgentState, load_checkpoint_for_repo, save_checkpoint
 
 app = typer.Typer(
     name="hybrid-migration-agent",
@@ -424,13 +424,13 @@ def run_phase_3_ui(
         f"[bold white]LibCST Codemod Files:[/bold white] [bold green]{codemod_count} (@ ₹0 cost)[/bold green]  |  "
         f"[bold white]LLM Patched Files:[/bold white] [bold cyan]{llm_count}[/bold cyan]  |  "
         f"[bold white]Tokens Accrued:[/bold white] {state.total_tokens_in + state.total_tokens_out:,} ({state.total_tokens_in:,} in, {state.total_tokens_out:,} out)  |  "
-        f"[bold white]Total Cost:[/bold white] [bold green]${state.total_cost_usd:.4f}[/bold green] (approx ₹{state.total_cost_usd * 86.5:.2f})",
+        f"[bold white]Total Cost (fallback is estimated):[/bold white] [bold green]${state.total_cost_usd:.4f}[/bold green] (approx ₹{state.total_cost_usd * 86.5:.2f})",
         border_style="green",
         title="[bold green]Phase 3 Cost & Engine Telemetry[/bold green]",
     )
     console.print(cost_panel)
     console.print(
-        "[bold green]✔ Phase 3 Complete: All batches patched, validated via fast gates, and committed.[/bold green]\n"
+        "[bold green]✔ Phase 3 Complete: All batches patched and validated via fast gates.[/bold green]\n"
     )
     return state
 
@@ -574,7 +574,7 @@ def render_audit_ui(
         f"({scorecard['total_tokens_in']:,} in, {scorecard['total_tokens_out']:,} out)",
     )
     score_table.add_row(
-        "Total Migration Cost",
+        "Total Migration Cost (fallback is estimated)",
         f"[bold green]${scorecard['total_cost_usd']:.4f} USD[/bold green] (approx ₹{scorecard['total_cost_usd'] * 86.5:.2f})",
         "< $0.05 per repository",
     )
@@ -692,7 +692,7 @@ def main(
     if from_phase is not None and from_phase > 0:
         prev_phase = from_phase - 1
         try:
-            state = load_checkpoint(prev_phase, base_dir=base_dir)
+            state = load_checkpoint_for_repo(prev_phase, repo_path, base_dir=base_dir)
             console.print(
                 f"[bold green]✔ Successfully loaded checkpoint for Phase {from_phase}:[/bold green] "
                 f"[cyan].agent_cache/state_phase{prev_phase}.json[/cyan]\n"

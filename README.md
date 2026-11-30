@@ -14,7 +14,7 @@
 4. **Phase 3 — Hybrid Patching Engine (`src/phase3_patcher.py`)**
    - **Tier 1 (`libcst`)**: Narrow deterministic codemod (`DirectRenameTransformer`) at `$0` LLM cost for 1-to-1 renames.
    * **Tier 2 (LLM Search/Replace)**: Scoped context packing + 2-tier matcher (exact + whitespace-normalized).
-   - **Per-Batch Fast Gate**: In-memory `ast.parse()` + Pyright on batch files before committing each batch.
+   - **Per-Batch Fast Gate**: In-memory `ast.parse()` + Pyright; batches that fail the gate receive a `wip:` commit prefix and review reason.
 5. **Phase 4 — Post-Graph Verification & Bounded Self-Healing (`src/phase4_verify.py`)**
    - Runs `/opt/venv-new/bin/pytest --cov=app` across the full repo, filters `baseline_failed_tests`, and uses bounded retries (`MAX_RETRIES=3`) with Flash → Pro escalation, SHA-256 error-hash loop breaking, and `git checkout` anti-regression rollback.
 6. **Audit Report (`src/report.py`)**

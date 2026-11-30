@@ -2,6 +2,8 @@
 
 import ast
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -10,6 +12,8 @@ import libcst as cst
 
 from src.llm import LLMRouter
 from src.state import AgentState, FileBatch, FileContext, MigrationRule, save_checkpoint
+
+logger = logging.getLogger(__name__)
 
 # Strict Search/Replace block regex
 SEARCH_REPLACE_PATTERN = re.compile(
@@ -90,8 +94,8 @@ def apply_narrow_codemod(source_code: str, rename_map: dict[str, str]) -> tuple[
         modified_tree = cst_tree.visit(transformer)
         if transformer.transformed:
             return True, modified_tree.code
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Unable to apply deterministic codemod: %s", exc)
     return False, source_code
 
 
@@ -186,7 +190,8 @@ def patch_file(
     all_callsites_deterministic = (
         len(ctx.call_sites) > 0
         and all(
-            any(
+            bool(cs.matched_rule_ids)
+            and all(
                 any(r.rule_id == rid and r.is_deterministic for r in state.rules)
                 for rid in cs.matched_rule_ids
             )
@@ -231,9 +236,11 @@ def patch_file(
     if not matches:
         # If model returned full code block instead, handle fallback
         if "```python" in resp.content:
-            extracted = resp.content.split("```python")[1].split("```")[0].strip()
-            ast.parse(extracted)
-            patched_code = extracted
+            for batch in state.batches:
+                if file_path in batch.files:
+                    batch.review_reasons.append(
+                        f"LLM returned full-file code for {file_path}; manual review required."
+                    )
     else:
         for search_block, replace_block in matches:
             success, patched_code, reason = apply_search_replace_patch(
@@ -244,6 +251,7 @@ def patch_file(
                 retry_prompt = (
                     f"Search block failed to match: {reason}.\n"
                     f"Search block:\n{search_block}\n"
+                    f"Current source code:\n```python\n{patched_code}\n```\n"
                     f"Please provide 3 extra lines of surrounding context in the SEARCH block."
                 )
                 retry_resp = router.complete(
@@ -256,8 +264,6 @@ def patch_file(
                 retry_matches = SEARCH_REPLACE_PATTERN.findall(retry_resp.content)
                 for s_b, r_b in retry_matches:
                     s2, patched_code, _ = apply_search_replace_patch(patched_code, s_b, r_b)
-                    if s2:
-                        break
 
     # Fast gate: syntax check
     ast.parse(patched_code)
@@ -281,17 +287,36 @@ def run_phase3(
 
     for batch in state.batches:
         batch_methods = set()
+        file_failed = False
         for fp in batch.files:
             ctx = state.file_contexts.get(
                 fp,
                 FileContext(file_path=fp, imports=[], module_globals=[], call_sites=[]),
             )
             # Skip files with no call sites, no module globals, and no SDK imports
-            if not ctx.call_sites and not ctx.module_globals:
+            sdk_module = re.split(r"[<=>!~\s]", state.target_sdk, maxsplit=1)[0]
+            has_sdk_import = any(
+                re.search(rf"\b(?:import|from)\s+{re.escape(sdk_module)}(?:\b|\.)", stmt)
+                for stmt in ctx.imports
+            )
+            if not ctx.call_sites and (not ctx.module_globals or not has_sdk_import):
                 continue
 
-            method, _ = patch_file(fp, repo_root, ctx, state, router)
+            file_path = repo_root / fp
+            original_code = file_path.read_text(encoding="utf-8")
+            try:
+                method, _ = patch_file(fp, repo_root, ctx, state, router)
+            except SyntaxError as exc:
+                file_path.write_text(original_code, encoding="utf-8")
+                batch.status = "failed"
+                batch.review_reasons.append(f"Invalid syntax while patching {fp}: {exc}")
+                file_failed = True
+                continue
             batch_methods.add(method)
+
+        if file_failed:
+            batch.status = "failed"
+            continue
 
         if "hybrid" in batch_methods or ("llm" in batch_methods and "codemod" in batch_methods):
             batch.patch_method = "hybrid"
@@ -314,11 +339,13 @@ def run_phase3(
                 "--outputjson",
             ] + batch_args
             p_code, p_out = exec_fn(pyright_cmd)
-            type_clean = True
+            type_clean = False
+            repair_path = None
+            repair_original = None
             try:
                 j_start = p_out.find("{")
                 if j_start != -1:
-                    p_data = json.loads(p_out[j_start:])
+                    p_data, _ = json.JSONDecoder().raw_decode(p_out[j_start:])
                     errs = [
                         d for d in p_data.get("generalDiagnostics", [])
                         if d.get("severity") == "error"
@@ -331,6 +358,8 @@ def run_phase3(
                             if err_file in batch.files:
                                 f_path = repo_root / err_file
                                 cur_src = f_path.read_text(encoding="utf-8")
+                                repair_path = f_path
+                                repair_original = cur_src
                                 fix_prompt = (
                                     f"Pyright reported a type error in `{err_file}` after migration:\n"
                                     f"- Line {d.get('range', {}).get('start', {}).get('line', 0) + 1}: {d.get('message')}\n\n"
@@ -356,33 +385,54 @@ def run_phase3(
                         p_code2, p_out2 = exec_fn(pyright_cmd)
                         j2 = p_out2.find("{")
                         if j2 != -1:
-                            p_data2 = json.loads(p_out2[j2:])
+                            p_data2, _ = json.JSONDecoder().raw_decode(p_out2[j2:])
                             errs2 = [
                                 d for d in p_data2.get("generalDiagnostics", [])
                                 if d.get("severity") == "error"
                             ]
                             type_clean = len(errs2) == 0
-            except Exception:
-                pass
+                            if errs2:
+                                batch.review_reasons.append("Pyright type errors remain after repair.")
+                    else:
+                        type_clean = True
+                else:
+                    batch.review_reasons.append("Pyright output did not contain JSON.")
+            except SyntaxError as exc:
+                if repair_path is not None and repair_original is not None:
+                    repair_path.write_text(repair_original, encoding="utf-8")
+                batch.status = "failed"
+                batch.review_reasons.append(f"Invalid syntax during Phase 3 repair: {exc}")
+            except Exception as exc:
+                batch.review_reasons.append(f"Pyright check or repair failed: {exc}")
             if type_clean:
                 batch.status = "type_checked"
 
-        # Commit each syntax- and type-clean batch
-        try:
-            subprocess.run(
-                ["git", "add"] + batch.files,
-                cwd=str(repo_root),
-                check=True,
-                capture_output=True,
+        type_gate_passed = batch.status == "type_checked"
+        if not type_gate_passed:
+            batch.review_reasons.append("Batch did not pass the Phase 3 type gate.")
+
+        if os.getenv("CODELIFT_AUTO_COMMIT") == "1":
+            commit_prefix = "migrate" if type_gate_passed else "wip"
+            try:
+                subprocess.run(
+                    ["git", "add"] + batch.files,
+                    cwd=str(repo_root),
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "commit", "-m", f"{commit_prefix}: batch {batch.batch_id}"],
+                    cwd=str(repo_root),
+                    check=True,
+                    capture_output=True,
+                )
+            except Exception:
+                logger.exception("Automatic commit failed for Phase 3 batch %s.", batch.batch_id)
+        else:
+            logger.warning(
+                "Automatic commit skipped for Phase 3 batch %s; set CODELIFT_AUTO_COMMIT=1 to enable.",
+                batch.batch_id,
             )
-            subprocess.run(
-                ["git", "commit", "-m", f"migrate: batch {batch.batch_id}"],
-                cwd=str(repo_root),
-                check=True,
-                capture_output=True,
-            )
-        except Exception:
-            pass
 
     save_checkpoint(state, 3, base_dir=base_dir)
     return state

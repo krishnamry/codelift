@@ -3,6 +3,8 @@
 import json
 import os
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 from pydantic import BaseModel
 import requests
@@ -18,6 +20,19 @@ PRICING = {
     FLASH_MODEL: {"input": 0.075 / 1_000_000, "output": 0.30 / 1_000_000},
     PRO_MODEL: {"input": 1.25 / 1_000_000, "output": 5.00 / 1_000_000},
 }
+
+
+def _retry_after_seconds(value: str) -> float | None:
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 
 class LLMResponse(BaseModel):
@@ -61,6 +76,7 @@ class LLMRouter:
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
+            "usage": {"include": True},
         }
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
@@ -73,7 +89,9 @@ class LLMRouter:
         }
 
         last_err = None
+        attempts = 0
         for attempt in range(max_retries):
+            attempts = attempt + 1
             try:
                 resp = requests.post(
                     f"{self.base_url}/chat/completions",
@@ -103,12 +121,21 @@ class LLMRouter:
                     )
                 else:
                     last_err = f"HTTP {resp.status_code}: {resp.text}"
-                    time.sleep(2 ** attempt)
+                    if resp.status_code in (400, 401, 403, 404):
+                        break
+                    delay = 2 ** attempt
+                    if resp.status_code == 429:
+                        retry_after = _retry_after_seconds(resp.headers.get("Retry-After", ""))
+                        if retry_after is not None:
+                            delay = retry_after
+                    if attempt < max_retries - 1:
+                        time.sleep(delay)
             except Exception as e:
                 last_err = str(e)
-                time.sleep(2 ** attempt)
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)
 
-        raise RuntimeError(f"LLM request failed after {max_retries} attempts: {last_err}")
+        raise RuntimeError(f"LLM request failed after {attempts} attempts: {last_err}")
 
     def track(self, state: AgentState, resp: LLMResponse) -> None:
         """Update AgentState token usage and costs."""

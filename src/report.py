@@ -1,19 +1,49 @@
 """Confidence Scoring & Audit Report Generation via Jinja2."""
 
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
+import re
 import subprocess
 from typing import Any
 import jinja2
 
 from src.state import AgentState
 
+logger = logging.getLogger(__name__)
+
 
 def compute_scorecard(state: AgentState, elapsed_seconds: float) -> dict[str, Any]:
     """Calculate aggregate migration metrics and statistics."""
-    unique_files = set()
-    codemod_files = 0
-    llm_files = 0
+    repo_root = Path(state.repo_path)
+    changed_files: set[str] = set()
+    if repo_root.is_dir():
+        tag_check = subprocess.run(
+            ["git", "tag", "--list", "pre-migration-baseline"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        reference = (
+            "pre-migration-baseline"
+            if tag_check.returncode == 0 and tag_check.stdout.strip()
+            else "HEAD~1..HEAD"
+        )
+        diff_result = subprocess.run(
+            ["git", "diff", "--name-only", reference],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if diff_result.returncode == 0:
+            changed_files = {Path(file_path).as_posix() for file_path in diff_result.stdout.splitlines()}
+        else:
+            logger.warning("Unable to determine changed files for scorecard: %s", diff_result.stderr.strip())
+    else:
+        logger.warning("Unable to determine changed files for scorecard: repository path does not exist.")
+
+    file_methods: dict[str, str] = {}
+    batch_files: set[str] = set()
 
     pass_at_1 = 0
     pass_at_3 = 0
@@ -21,13 +51,16 @@ def compute_scorecard(state: AgentState, elapsed_seconds: float) -> dict[str, An
 
     for b in state.batches:
         for f in b.files:
-            unique_files.add(f)
-            if b.patch_method == "codemod":
-                codemod_files += 1
-            elif b.patch_method in ("llm", "hybrid"):
-                llm_files += 1
+            batch_files.add(f)
+            if b.patch_method:
+                previous_method = file_methods.get(f)
+                file_methods[f] = (
+                    b.patch_method
+                    if previous_method is None or previous_method == b.patch_method
+                    else "hybrid"
+                )
 
-        if b.status == "verified":
+        if b.status == "verified" and b.patch_method is not None:
             if b.retries == 0:
                 pass_at_1 += 1
             else:
@@ -35,6 +68,9 @@ def compute_scorecard(state: AgentState, elapsed_seconds: float) -> dict[str, An
         elif b.status == "failed":
             failed_count += 1
 
+    unique_files = batch_files.intersection(changed_files)
+    codemod_files = sum(file_methods[file_path] == "codemod" for file_path in file_methods)
+    llm_files = sum(file_methods[file_path] in ("llm", "hybrid") for file_path in file_methods)
     total_patched = codemod_files + llm_files
     codemod_percent = int((codemod_files / total_patched) * 100) if total_patched > 0 else 0
 
@@ -118,6 +154,11 @@ def render_audit_report(
         )
 
     unified_diff = get_unified_diff(repo_root)
+    longest_backtick_run = max(
+        (len(run) for run in re.findall(r"`+", unified_diff)),
+        default=0,
+    )
+    diff_fence = "`" * max(3, longest_backtick_run + 1)
 
     template_str = template_path.read_text(encoding="utf-8")
     template = jinja2.Template(template_str)
@@ -131,6 +172,7 @@ def render_audit_report(
         scorecard=scorecard,
         file_risk_rows=file_risk_rows,
         unified_diff=unified_diff,
+        diff_fence=diff_fence,
     )
 
     # Save to report file
