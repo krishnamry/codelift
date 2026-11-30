@@ -1,0 +1,69 @@
+name: codelift E2E Migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_path:
+        description: "Target repository path"
+        required: true
+        default: "benchmark_repo"
+      target_sdk:
+        description: "Target SDK version"
+        required: true
+        default: "openai>=1.0.0"
+
+jobs:
+  e2e-migration:
+    name: Full 4-Phase E2E Migration Run
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Build dual-venv sandbox Docker image
+        run: docker build -t api-migration-sandbox:latest sandbox/
+
+      - name: Run full 4-phase migration pipeline
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: |
+          if [ -z "$OPENROUTER_API_KEY" ]; then
+            echo "ERROR: OPENROUTER_API_KEY secret is not configured in GitHub repository secrets."
+            exit 1
+          fi
+          python -m src.main \
+            --repo-path "${{ github.event.inputs.repo_path }}" \
+            --target-sdk "${{ github.event.inputs.target_sdk }}"
+
+      - name: Verify audit report and zero regressions
+        run: |
+          python - <<'EOF'
+          from src.state import load_checkpoint
+          state = load_checkpoint(4)
+          failed = [b for b in state.batches if b.status == "failed"]
+          assert not failed, f"Migration had failed batches: {failed}"
+          legacy = [b for b in state.batches if "app/legacy.py" in b.files]
+          assert legacy and legacy[0].confidence == "NEEDS REVIEW"
+          print("E2E verification passed! Regressions: 0")
+          EOF
+
+      - name: Upload audit report & phase checkpoints
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-audit-artifacts
+          path: |
+            .agent_cache/
+            ${{ github.event.inputs.repo_path }}/audit_report.md

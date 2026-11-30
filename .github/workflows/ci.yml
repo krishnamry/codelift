@@ -1,0 +1,132 @@
+name: codelift CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-and-integration-tests:
+    name: Unit & Integration Tests (Python 3.11)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Compile-check all source modules
+        run: python -m py_compile src/*.py
+
+      - name: Verify CLI entrypoint
+        run: python -m src.main --help
+
+      - name: Run unit & integration tests
+        run: python -m unittest discover -s tests -v
+
+  docker-sandbox-gate:
+    name: Dual-Venv Docker Sandbox & Phase 0/2 Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install host dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Build dual-venv sandbox Docker image
+        run: docker build -t api-migration-sandbox:latest sandbox/
+
+      - name: Verify Gate 00-04 (Dual-Venv Old vs New SDK Behavior)
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          from src.sandbox import DockerSandbox
+          from src.phase4_verify import parse_pytest_failures
+
+          repo = Path("benchmark_repo").resolve()
+          with DockerSandbox(repo) as sb:
+              assert sb.container is not None, "Docker container failed to start"
+
+              code_old, out_old = sb.exec(["/opt/venv-old/bin/pytest", "--tb=no", "-q"])
+              print("=== /opt/venv-old ===\n", out_old)
+              old_failures = parse_pytest_failures(out_old)
+              assert old_failures == {"tests/test_broken.py::test_pre_existing_baseline_failure"}, (
+                  f"Expected only baseline failure in venv-old, got {old_failures}"
+              )
+
+              code_new, out_new = sb.exec(["/opt/venv-new/bin/pytest", "--tb=no", "-q"])
+              print("=== /opt/venv-new ===\n", out_new)
+              new_failures = parse_pytest_failures(out_new)
+              assert len(new_failures) == 3, f"Expected 3 failures pre-migration in venv-new, got {new_failures}"
+              assert "tests/test_broken.py::test_pre_existing_baseline_failure" in new_failures
+
+              code_py, out_py = sb.exec(["/opt/venv-new/bin/pyright", "--version"])
+              print("Pyright version:", out_py.strip())
+              assert code_py == 0
+          EOF
+
+      - name: Verify Phase 2 Impact & SCC Grouping in Docker
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          from src.state import AgentState, MigrationRule
+          from src.sandbox import DockerSandbox
+          from src.phase2_impact import run_phase2
+
+          repo = Path("benchmark_repo").resolve()
+          state = AgentState(
+              repo_path="benchmark_repo",
+              target_sdk="openai>=1.0.0",
+              rules=[
+                  MigrationRule(
+                      rule_id="R1",
+                      target_symbol="openai.ChatCompletion.create",
+                      replacement_symbol="client.chat.completions.create",
+                      change_type="signature_change",
+                      old_pattern="openai.ChatCompletion.create()",
+                      new_pattern="client.chat.completions.create()",
+                      notes="Signature change",
+                  ),
+                  MigrationRule(
+                      rule_id="R2",
+                      target_symbol="openai.error.OpenAIError",
+                      replacement_symbol="openai.OpenAIError",
+                      change_type="rename",
+                      old_pattern="openai.error.OpenAIError",
+                      new_pattern="openai.OpenAIError",
+                      notes="Exception rename",
+                      is_deterministic=True,
+                  ),
+              ],
+          )
+
+          with DockerSandbox(repo) as sb:
+              updated = run_phase2(state, exec_fn=sb.exec, base_dir=Path.cwd())
+
+          scc_batches = [b for b in updated.batches if len(b.files) > 1]
+          assert len(scc_batches) == 1
+          assert set(scc_batches[0].files) == {"app/models.py", "app/services.py"}
+          assert len(updated.file_contexts["app/client.py"].module_globals) == 2
+          print("Phase 2 Docker + Pyright + SCC gate passed!")
+          EOF
