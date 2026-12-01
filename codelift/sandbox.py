@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Optional
 import docker
 from docker.models.containers import Container
 
-from src.state import AgentState, DeprecationSignal
+from codelift.state import AgentState, DeprecationSignal
 
 
 @dataclass
@@ -37,6 +38,8 @@ class DockerSandbox:
         self.network_disabled = network_disabled
         self.client: Optional[docker.DockerClient] = None
         self.container: Optional[Container] = None
+        self.start_error: Optional[str] = None
+        self.mode: str = "docker"
         if auto_start:
             self.start()
 
@@ -57,8 +60,12 @@ class DockerSandbox:
                 environment={"PYTHONDONTWRITEBYTECODE": "1"},
                 volumes={str(self.repo_path): {"bind": "/workspace", "mode": "rw"}},
             )
-        except Exception:
+            self.mode = "docker"
+            self.start_error = None
+        except Exception as exc:
             self.container = None
+            self.mode = "local_fallback"
+            self.start_error = f"{type(exc).__name__}: {exc}"
 
     def run(
         self,
@@ -80,11 +87,29 @@ class DockerSandbox:
             return ExecResult(exit_code=res.exit_code or 0, stdout=out, stderr=err)
 
         # Local fallback if container not available
-        local_cmd = [cmd[0], *cmd[1:]]
+        host_cmd: list[str] = []
+        for idx, arg in enumerate(cmd):
+            if idx == 0 and arg.startswith(("/opt/venv-old/bin/", "/opt/venv-new/bin/")):
+                tool = Path(arg).name
+                if tool == "pytest":
+                    host_cmd.extend([sys.executable, "-m", "pytest"])
+                else:
+                    host_cmd.append(tool)
+            elif arg == "/workspace":
+                host_cmd.append(str(self.repo_path))
+            else:
+                host_cmd.append(arg.replace("/workspace/", f"{self.repo_path}/"))
+
+        host_cwd = str(self.repo_path)
+        if workdir.startswith("/workspace/"):
+            candidate_cwd = self.repo_path / workdir[len("/workspace/"):]
+            if candidate_cwd.is_dir():
+                host_cwd = str(candidate_cwd)
+
         try:
             proc = subprocess.run(
-                local_cmd,
-                cwd=str(self.repo_path),
+                host_cmd,
+                cwd=host_cwd,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -92,6 +117,8 @@ class DockerSandbox:
             return ExecResult(exit_code=proc.returncode, stdout=proc.stdout, stderr=proc.stderr)
         except subprocess.TimeoutExpired:
             return ExecResult(exit_code=124, stdout="", stderr=f"Command timed out after {timeout}s")
+        except FileNotFoundError as exc:
+            return ExecResult(exit_code=127, stdout="", stderr=f"Local fallback binary missing: {exc}")
         except Exception as e:
             return ExecResult(exit_code=1, stdout="", stderr=str(e))
 
@@ -171,7 +198,7 @@ def parse_baseline_warnings(report_path: Path, repo_root: Path) -> list[Deprecat
                 except ValueError:
                     continue
             else:
-                candidate = normalized_raw.lstrip("./")
+                candidate = normalized_raw.removeprefix("./")
                 if not candidate.startswith(".."):
                     rel_path = candidate
 
@@ -191,6 +218,8 @@ def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentS
     report_rel = ".agent_cache/baseline.json"
     cache_dir = repo_root / ".agent_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
+    report_path = repo_root / report_rel
+    report_path.unlink(missing_ok=True)
     cmd = [
         "/opt/venv-old/bin/pytest",
         "-W",

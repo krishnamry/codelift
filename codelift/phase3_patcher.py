@@ -9,19 +9,20 @@ import textwrap
 from typing import Any, Optional
 import libcst as cst
 
-from src.llm import LLMRouter
-from src.state import (
+from codelift.llm import LLMRouter
+from codelift.state import (
     AgentState,
     FileBatch,
     FileContext,
     LearnedFix,
     MigrationRule,
+    resolve_cache_dir,
     save_checkpoint,
 )
 
-# Strict Search/Replace block regex
+# Strict Search/Replace block regex (supports empty REPLACE blocks)
 SEARCH_REPLACE_PATTERN = re.compile(
-    r"<<<<<<< SEARCH\r?\n(.*?)\r?\n=======\r?\n(.*?)\r?\n>>>>>>> REPLACE",
+    r"<<<<<<< SEARCH\r?\n(.*?)\r?\n=======\r?\n(?:((?:(?!>>>>>>> REPLACE).)*?)\r?\n)?>>>>>>> REPLACE",
     re.DOTALL,
 )
 
@@ -218,7 +219,7 @@ def _load_learned_fixes(
         _add(fix)
 
     if base_dir is not None:
-        cache_path = Path(base_dir) / ".agent_cache" / "learned_fixes.json"
+        cache_path = resolve_cache_dir(base_dir) / "learned_fixes.json"
         if cache_path.exists():
             try:
                 raw = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -283,6 +284,14 @@ def get_git_style_examples(repo_path: str, target_symbol: str, max_chars: int = 
     return ""
 
 
+def _normalize_newlines(text: str, newline_style: str) -> str:
+    """Normalize text line endings to the target newline_style ('\\n' or '\\r\\n')."""
+    normalized = text.replace("\r\n", "\n")
+    if newline_style != "\n":
+        return normalized.replace("\n", newline_style)
+    return normalized
+
+
 def patch_file(
     file_path: str,
     repo_root: Path,
@@ -294,7 +303,9 @@ def patch_file(
 ) -> tuple[str, str]:
     """Patch single file using Tier 1 (LibCST) with fallthrough to Tier 2 (LLM)."""
     full_path = repo_root / file_path
-    original_code = full_path.read_text(encoding="utf-8")
+    raw_bytes = full_path.read_bytes()
+    newline_style = "\r\n" if b"\r\n" in raw_bytes else "\n"
+    original_code = raw_bytes.decode("utf-8").replace("\r\n", "\n")
 
     # Build direct rename map for Tier 1
     rename_map = {
@@ -303,15 +314,18 @@ def patch_file(
         if r.is_deterministic and r.replacement_symbol
     }
 
-    # Check if all call sites in this file are covered by deterministic rules
-    all_callsites_deterministic = (
+    # Check if all call sites in this file are covered strictly by verified deterministic rules
+    rule_map = {r.rule_id: r for r in state.rules}
+    all_rule_ids = [rid for cs in ctx.call_sites for rid in cs.matched_rule_ids]
+    is_fully_deterministic = (
         len(ctx.call_sites) > 0
+        and all(bool(cs.matched_rule_ids) for cs in ctx.call_sites)
+        and bool(all_rule_ids)
         and all(
-            any(
-                any(r.rule_id == rid and r.is_deterministic for r in state.rules)
-                for rid in cs.matched_rule_ids
-            )
-            for cs in ctx.call_sites
+            rid in rule_map
+            and rule_map[rid].is_deterministic
+            and rule_map[rid].verified_against_sdk
+            for rid in all_rule_ids
         )
     )
 
@@ -333,11 +347,12 @@ def patch_file(
         )
     else:
         transformed, new_code = False, original_code
-    if transformed and all_callsites_deterministic:
+    if transformed and is_fully_deterministic:
         # Validate syntax
         ast.parse(new_code)
-        full_path.write_text(new_code, encoding="utf-8")
-        return "codemod", new_code
+        final_code = _normalize_newlines(new_code, newline_style)
+        full_path.write_bytes(final_code.encode("utf-8"))
+        return "codemod", final_code
 
     # Fall through to Tier 2: LLM Search/Replace
     current_code = new_code if transformed else original_code
@@ -371,7 +386,6 @@ def patch_file(
     if learned_fixes_section:
         extra_sections.append(learned_fixes_section)
 
-    rule_map = {r.rule_id: r for r in state.rules}
     triggered_symbols: list[str] = []
     seen_symbols: set[str] = set()
     for cs in ctx.call_sites:
@@ -450,6 +464,7 @@ def patch_file(
     # Parse Search/Replace blocks
     matches = SEARCH_REPLACE_PATTERN.findall(resp.content)
     patched_code = current_code
+    applied_count = 0
 
     if not matches:
         # Only accept a full-file python block fallback if it contains real code (not a comment stub)
@@ -458,17 +473,23 @@ def patch_file(
             tree = ast.parse(extracted)
             if tree.body and len(extracted.splitlines()) >= max(1, len(current_code.splitlines()) // 2):
                 patched_code = extracted
+                applied_count += 1
     else:
         for search_block, replace_block in matches:
+            replace_block = replace_block or ""
             success, patched_code, reason = apply_search_replace_patch(
                 patched_code, search_block, replace_block
             )
-            if not success:
-                # Retry with context request if search block failed
+            if success:
+                applied_count += 1
+            else:
+                # Retry with full context if search block failed
                 retry_prompt = (
-                    f"Search block failed to match: {reason}.\n"
-                    f"Search block:\n{search_block}\n"
-                    f"Please provide 3 extra lines of surrounding context in the SEARCH block."
+                    f"Your previous SEARCH block did not match `{file_path}` ({reason}).\n"
+                    f"Failed SEARCH:\n```python\n{search_block}\n```\n"
+                    f"Intended REPLACE:\n```python\n{replace_block}\n```\n"
+                    f"Current file content:\n```python\n{patched_code}\n```\n"
+                    "Return a corrected SEARCH/REPLACE block copied verbatim from the current file."
                 )
                 retry_resp = router.complete(
                     prompt=retry_prompt,
@@ -479,16 +500,22 @@ def patch_file(
                 router.track(state, retry_resp)
                 retry_matches = SEARCH_REPLACE_PATTERN.findall(retry_resp.content)
                 for s_b, r_b in retry_matches:
+                    r_b = r_b or ""
                     s2, patched_code, _ = apply_search_replace_patch(patched_code, s_b, r_b)
                     if s2:
+                        applied_count += 1
                         break
+
+    if applied_count == 0:
+        return "failed", current_code
 
     # Fast gate: syntax check
     ast.parse(patched_code)
-    full_path.write_text(patched_code, encoding="utf-8")
+    final_code = _normalize_newlines(patched_code, newline_style)
+    full_path.write_bytes(final_code.encode("utf-8"))
 
     method = "hybrid" if transformed else "llm"
-    return method, patched_code
+    return method, final_code
 
 
 def _normalize_pyright_err_file(raw_err_file: str, repo_root: Path) -> str:
@@ -499,6 +526,28 @@ def _normalize_pyright_err_file(raw_err_file: str, repo_root: Path) -> str:
         return Path(raw_err_file).resolve().relative_to(repo_root.resolve()).as_posix()
     except Exception:
         return raw_err_file.lstrip("/")
+
+
+def _parse_pyright_gate_output(
+    exit_code: Any, output: Any
+) -> tuple[bool, dict[str, Any]]:
+    """Parse Pyright JSON output for the fast gate; return (ok, parsed_dict)."""
+    if not isinstance(output, str):
+        return False, {}
+    j_start = output.find("{")
+    if j_start == -1:
+        return False, {}
+    try:
+        data, _ = json.JSONDecoder().raw_decode(output, j_start)
+    except Exception:
+        return False, {}
+    if not isinstance(data, dict):
+        return False, {}
+    diags = data.get("generalDiagnostics")
+    has_valid_diags = isinstance(diags, list) and len(diags) > 0
+    if exit_code not in (0, 1) and not has_valid_diags:
+        return False, {}
+    return True, data
 
 
 def run_pyright_fast_gate(
@@ -519,64 +568,79 @@ def run_pyright_fast_gate(
         "/opt/venv-new/bin/python",
         "--outputjson",
     ] + batch_args
-    _, p_out = exec_fn(pyright_cmd)
+    p_code, p_out = exec_fn(pyright_cmd)
+    ok, p_data = _parse_pyright_gate_output(p_code, p_out)
+    if not ok:
+        type_clean = False
+        remaining_errors = -1
+        batch.review_reasons.append("Pyright oracle failed")
+        return type_clean, remaining_errors
+
     type_clean = True
     remaining_errors = 0
 
     try:
-        j_start = p_out.find("{")
-        if j_start != -1:
-            p_data, _ = json.JSONDecoder().raw_decode(p_out, j_start)
-            errs = [
-                d for d in p_data.get("generalDiagnostics", [])
+        errs = [
+            d for d in p_data.get("generalDiagnostics", [])
+            if d.get("severity") == "error"
+        ]
+        if errs:
+            type_clean = False
+            remaining_errors = len(errs)
+            for d in errs:
+                err_file = _normalize_pyright_err_file(d.get("file", ""), repo_root)
+                if err_file in batch.files:
+                    f_path = repo_root / err_file
+                    raw_bytes = f_path.read_bytes()
+                    newline_style = "\r\n" if b"\r\n" in raw_bytes else "\n"
+                    cur_src = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+                    fix_prompt = (
+                        f"Pyright reported a type error in `{err_file}` after migration:\n"
+                        f"- Line {d.get('range', {}).get('start', {}).get('line', 0) + 1}: {d.get('message')}\n\n"
+                        f"Current source:\n```python\n{cur_src}\n```\n\n"
+                        "Provide surgical Search/Replace blocks to fix this type error."
+                    )
+                    fix_resp = router.complete(
+                        prompt=fix_prompt,
+                        system_prompt=TIER2_SYSTEM_PROMPT,
+                        model_tier="flash",
+                        max_tokens=2000,
+                    )
+                    router.track(state, fix_resp)
+                    for s_b, r_b in SEARCH_REPLACE_PATTERN.findall(fix_resp.content):
+                        r_b = r_b or ""
+                        ok_patch, new_src, _ = apply_search_replace_patch(cur_src, s_b, r_b)
+                        if ok_patch:
+                            ast.parse(new_src)
+                            normalized_src = _normalize_newlines(new_src, newline_style)
+                            f_path.write_bytes(normalized_src.encode("utf-8"))
+                            cur_src = new_src
+                            if batch.patch_method == "codemod":
+                                batch.patch_method = "hybrid"
+
+            p_code2, p_out2 = exec_fn(pyright_cmd)
+            ok2, p_data2 = _parse_pyright_gate_output(p_code2, p_out2)
+            if not ok2:
+                type_clean = False
+                remaining_errors = -1
+                batch.review_reasons.append("Pyright oracle failed")
+                return type_clean, remaining_errors
+
+            errs2 = [
+                d for d in p_data2.get("generalDiagnostics", [])
                 if d.get("severity") == "error"
             ]
-            if errs:
-                type_clean = False
-                remaining_errors = len(errs)
-                for d in errs:
-                    err_file = _normalize_pyright_err_file(d.get("file", ""), repo_root)
-                    if err_file in batch.files:
-                        f_path = repo_root / err_file
-                        cur_src = f_path.read_text(encoding="utf-8")
-                        fix_prompt = (
-                            f"Pyright reported a type error in `{err_file}` after migration:\n"
-                            f"- Line {d.get('range', {}).get('start', {}).get('line', 0) + 1}: {d.get('message')}\n\n"
-                            f"Current source:\n```python\n{cur_src}\n```\n\n"
-                            "Provide surgical Search/Replace blocks to fix this type error."
-                        )
-                        fix_resp = router.complete(
-                            prompt=fix_prompt,
-                            system_prompt=TIER2_SYSTEM_PROMPT,
-                            model_tier="flash",
-                            max_tokens=2000,
-                        )
-                        router.track(state, fix_resp)
-                        for s_b, r_b in SEARCH_REPLACE_PATTERN.findall(fix_resp.content):
-                            ok, new_src, _ = apply_search_replace_patch(cur_src, s_b, r_b)
-                            if ok:
-                                ast.parse(new_src)
-                                f_path.write_text(new_src, encoding="utf-8")
-                                cur_src = new_src
-                                if batch.patch_method == "codemod":
-                                    batch.patch_method = "hybrid"
-
-                _, p_out2 = exec_fn(pyright_cmd)
-                j2 = p_out2.find("{")
-                if j2 != -1:
-                    p_data2, _ = json.JSONDecoder().raw_decode(p_out2, j2)
-                    errs2 = [
-                        d for d in p_data2.get("generalDiagnostics", [])
-                        if d.get("severity") == "error"
-                    ]
-                    remaining_errors = len(errs2)
-                    type_clean = remaining_errors == 0
-                    if not type_clean:
-                        batch.review_reasons.append(
-                            f"Pyright reported {remaining_errors} error(s) after Phase 3 fast repair"
-                        )
+            remaining_errors = len(errs2)
+            type_clean = remaining_errors == 0
+            if not type_clean:
+                batch.review_reasons.append(
+                    f"Pyright reported {remaining_errors} error(s) after Phase 3 fast repair"
+                )
     except Exception:
-        pass
+        type_clean = False
+        remaining_errors = -1
+        batch.review_reasons.append("Pyright oracle failed")
+        return type_clean, remaining_errors
 
     if type_clean:
         batch.status = "type_checked"
@@ -624,6 +688,11 @@ def run_phase3(
             batch.patch_method = "codemod"
         else:
             batch.patch_method = None
+
+        if "failed" in batch_methods:
+            batch.status = "failed"
+            batch.review_reasons.append("LLM patch failed to match source")
+            continue
 
         batch.status = "patched"
 

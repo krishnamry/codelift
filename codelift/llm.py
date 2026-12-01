@@ -9,16 +9,19 @@ from typing import Any, Literal
 from pydantic import BaseModel
 import requests
 
-from src.state import AgentState
+from codelift.state import AgentState
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 # Default model identifiers per provider
 FLASH_MODEL = os.getenv("MIGRATION_FLASH_MODEL", "google/gemini-2.5-flash")
 PRO_MODEL = os.getenv("MIGRATION_PRO_MODEL", "google/gemini-2.5-pro")
 GEMINI_FLASH_MODEL = "gemini-3-flash-preview"
 GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
+OPENAI_FLASH_MODEL = "gpt-4o-mini"
+OPENAI_PRO_MODEL = "gpt-4o"
 GEMINI_FALLBACK_MODELS = [
     "gemini-3-flash-preview",
     "gemini-3.1-flash-lite-preview",
@@ -32,6 +35,10 @@ PRICING = {
     PRO_MODEL: {"input": 1.25 / 1_000_000, "output": 5.00 / 1_000_000},
     GEMINI_FLASH_MODEL: {"input": 0.075 / 1_000_000, "output": 0.30 / 1_000_000},
     GEMINI_PRO_MODEL: {"input": 1.25 / 1_000_000, "output": 5.00 / 1_000_000},
+    OPENAI_FLASH_MODEL: {"input": 0.15 / 1_000_000, "output": 0.60 / 1_000_000},
+    OPENAI_PRO_MODEL: {"input": 2.50 / 1_000_000, "output": 10.00 / 1_000_000},
+    "flash_default": {"input": 0.075 / 1_000_000, "output": 0.30 / 1_000_000},
+    "pro_default": {"input": 1.25 / 1_000_000, "output": 5.00 / 1_000_000},
 }
 
 
@@ -85,6 +92,7 @@ class LLMRouter:
         use_cache: bool = True,
         cache_path: Path | str = ".agent_cache/llm_cache.json",
     ):
+        self.provider: Literal["openrouter", "gemini", "openai"]
         if api_key is None:
             _load_dotenv_if_present()
             gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
@@ -92,28 +100,47 @@ class LLMRouter:
             openai_key = os.getenv("OPENAI_API_KEY")
             if gemini_key:
                 self.api_key: str | None = gemini_key
+                self.provider = "gemini"
                 resolved_base = base_url or GEMINI_OPENAI_BASE_URL
             elif openrouter_key:
                 self.api_key = openrouter_key
+                self.provider = "openrouter"
                 resolved_base = base_url or OPENROUTER_BASE_URL
             elif openai_key:
                 self.api_key = openai_key
-                resolved_base = base_url or (
-                    GEMINI_OPENAI_BASE_URL
-                    if openai_key.startswith(("AQ.", "AIza"))
-                    else OPENROUTER_BASE_URL
-                )
+                if openai_key.startswith("sk-or-"):
+                    self.provider = "openrouter"
+                    resolved_base = base_url or OPENROUTER_BASE_URL
+                elif openai_key.startswith(("AQ.", "AIza")):
+                    self.provider = "gemini"
+                    resolved_base = base_url or GEMINI_OPENAI_BASE_URL
+                else:
+                    self.provider = "openai"
+                    resolved_base = base_url or OPENAI_BASE_URL
             else:
                 self.api_key = None
+                self.provider = "gemini"
                 resolved_base = base_url or GEMINI_OPENAI_BASE_URL
         else:
             self.api_key = api_key
-            if base_url is not None:
-                resolved_base = base_url
+            if api_key.startswith("sk-or-"):
+                self.provider = "openrouter"
+                default_base = OPENROUTER_BASE_URL
             elif api_key.startswith(("AQ.", "AIza")):
-                resolved_base = GEMINI_OPENAI_BASE_URL
+                self.provider = "gemini"
+                default_base = GEMINI_OPENAI_BASE_URL
             else:
-                resolved_base = OPENROUTER_BASE_URL
+                self.provider = "openai"
+                default_base = OPENAI_BASE_URL
+            resolved_base = base_url if base_url is not None else default_base
+
+        if base_url is not None:
+            if "generativelanguage.googleapis.com" in resolved_base:
+                self.provider = "gemini"
+            elif "openrouter.ai" in resolved_base:
+                self.provider = "openrouter"
+            elif "api.openai.com" in resolved_base:
+                self.provider = "openai"
 
         self.base_url = resolved_base.rstrip("/")
         self.use_cache = use_cache
@@ -122,13 +149,17 @@ class LLMRouter:
 
     @property
     def is_gemini(self) -> bool:
-        return "generativelanguage.googleapis.com" in self.base_url
+        return self.provider == "gemini" or "generativelanguage.googleapis.com" in self.base_url
 
     def _resolve_model(self, model_tier: Literal["flash", "pro"]) -> str:
-        if self.is_gemini:
+        if self.provider == "gemini":
             if model_tier == "pro":
                 return os.getenv("MIGRATION_PRO_MODEL", GEMINI_PRO_MODEL)
             return os.getenv("MIGRATION_FLASH_MODEL", GEMINI_FLASH_MODEL)
+        if self.provider == "openai":
+            if model_tier == "pro":
+                return os.getenv("MIGRATION_PRO_MODEL", OPENAI_PRO_MODEL)
+            return os.getenv("MIGRATION_FLASH_MODEL", OPENAI_FLASH_MODEL)
         if model_tier == "pro":
             return os.getenv("MIGRATION_PRO_MODEL", PRO_MODEL)
         return os.getenv("MIGRATION_FLASH_MODEL", FLASH_MODEL)
@@ -147,14 +178,28 @@ class LLMRouter:
 
     @staticmethod
     def _make_cache_key(
-        model_tier: str,
-        prompt: str,
-        system_prompt: str | None,
+        provider: str,
+        resolved_model: str,
+        max_tokens: int,
+        temperature: float,
         json_mode: bool,
+        system_prompt: str | None,
+        prompt: str,
     ) -> str:
-        raw = f"{model_tier}|{json_mode}|{system_prompt or ''}|{prompt}"
+        raw = json.dumps(
+            {
+                "provider": provider,
+                "model": resolved_model,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+                "json_mode": json_mode,
+                "system_prompt": system_prompt or "",
+                "prompt": prompt,
+            },
+            sort_keys=True,
+        )
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        return f"{model_tier}:{digest}"
+        return f"{provider}:{resolved_model}:{digest}"
 
     def complete(
         self,
@@ -167,7 +212,16 @@ class LLMRouter:
         max_retries: int = 4,
     ) -> LLMResponse:
         """Execute a completion using Flash or Pro model with deterministic disk cache and retry logic."""
-        cache_key = self._make_cache_key(model_tier, prompt, system_prompt, json_mode)
+        resolved_model = self._resolve_model(model_tier)
+        cache_key = self._make_cache_key(
+            provider=self.provider,
+            resolved_model=resolved_model,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            json_mode=json_mode,
+            system_prompt=system_prompt,
+            prompt=prompt,
+        )
         if self.use_cache and cache_key in self._cache:
             entry = self._cache[cache_key]
             return LLMResponse(
@@ -175,16 +229,14 @@ class LLMRouter:
                 tokens_in=0,
                 tokens_out=0,
                 cost_usd=0.0,
-                model=entry.get("model", self._resolve_model(model_tier)),
+                model=entry.get("model", resolved_model),
                 cached=True,
             )
 
         if not self.api_key:
             raise ValueError(
-                "No API key configured for LLM. Please set GEMINI_API_KEY or OPENROUTER_API_KEY."
+                "No API key configured for LLM. Please set GEMINI_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY."
             )
-
-        model = self._resolve_model(model_tier)
 
         messages = []
         if system_prompt:
@@ -193,7 +245,7 @@ class LLMRouter:
 
         effective_max_tokens = max(max_tokens, 4096) if self.is_gemini else max_tokens
         payload: dict[str, Any] = {
-            "model": model,
+            "model": resolved_model,
             "messages": messages,
             "max_tokens": effective_max_tokens,
             "temperature": temperature,
@@ -208,12 +260,12 @@ class LLMRouter:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
-        if "openrouter.ai" in self.base_url:
+        if self.provider == "openrouter" or "openrouter.ai" in self.base_url:
             headers["HTTP-Referer"] = "https://github.com/api-migration-agent"
             headers["X-Title"] = "Hybrid API Migration Agent"
 
         fallback_queue = (
-            [m for m in GEMINI_FALLBACK_MODELS if m != model]
+            [m for m in GEMINI_FALLBACK_MODELS if m != resolved_model]
             if self.is_gemini
             else []
         )
@@ -228,45 +280,65 @@ class LLMRouter:
                     json=payload,
                     timeout=60,
                 )
-                if resp.status_code == 200:
-                    data = resp.json()
-                    choice = data["choices"][0]
-                    content = choice["message"]["content"] or ""
-                    usage = data.get("usage") or {}
-                    tokens_in = int(usage.get("prompt_tokens") or 0)
-                    tokens_out = int(usage.get("completion_tokens") or 0)
-
-                    cost = usage.get("cost")
-                    if cost is None:
-                        default_rate = PRICING[GEMINI_FLASH_MODEL] if self.is_gemini else PRICING[FLASH_MODEL]
-                        rates = PRICING.get(payload["model"], default_rate)
-                        cost = (tokens_in * rates["input"]) + (tokens_out * rates["output"])
-
-                    result = LLMResponse(
-                        content=content.strip(),
-                        tokens_in=tokens_in,
-                        tokens_out=tokens_out,
-                        cost_usd=float(cost),
-                        model=payload["model"],
-                        cached=False,
-                    )
-                    if self.use_cache:
-                        self._cache[cache_key] = {
-                            "content": result.content,
-                            "model": result.model,
-                        }
-                        self._save_cache()
-                    return result
-                else:
-                    last_err = f"HTTP {resp.status_code}: {resp.text}"
-                    # On Gemini, fall back across available models on quota/availability errors
-                    if self.is_gemini and resp.status_code in (404, 429, 503) and fallback_queue:
-                        payload["model"] = fallback_queue.pop(0)
-                        continue
-                    time.sleep(min(2 ** attempt, 8))
             except Exception as e:
                 last_err = str(e)
                 time.sleep(1.5 if "SSL" in last_err else min(2 ** attempt, 8))
+                continue
+
+            if resp.status_code in (400, 401, 403):
+                raise RuntimeError(f"Non-retryable LLM API error {resp.status_code}: {resp.text}")
+
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                    choice = data["choices"][0]
+                    content = choice["message"]["content"] or ""
+                    finish_reason = choice.get("finish_reason")
+                    usage = data.get("usage") or {}
+                    tokens_in = int(usage.get("prompt_tokens") or 0)
+                    tokens_out = int(usage.get("completion_tokens") or 0)
+                except Exception as e:
+                    last_err = str(e)
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+
+                actual_model = payload["model"]
+                cost = usage.get("cost")
+                if cost is None:
+                    default_rate = (
+                        PRICING["pro_default"] if model_tier == "pro" else PRICING["flash_default"]
+                    )
+                    rates = PRICING.get(actual_model, default_rate)
+                    cost = (tokens_in * rates["input"]) + (tokens_out * rates["output"])
+
+                stripped_content = content.strip()
+                result = LLMResponse(
+                    content=stripped_content,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                    cost_usd=float(cost),
+                    model=actual_model,
+                    cached=False,
+                )
+                if (
+                    self.use_cache
+                    and bool(stripped_content)
+                    and finish_reason != "length"
+                    and actual_model == resolved_model
+                ):
+                    self._cache[cache_key] = {
+                        "content": result.content,
+                        "model": result.model,
+                    }
+                    self._save_cache()
+                return result
+            else:
+                last_err = f"HTTP {resp.status_code}: {resp.text}"
+                # On Gemini, fall back across available models on quota/availability errors
+                if self.is_gemini and resp.status_code in (404, 429, 503) and fallback_queue:
+                    payload["model"] = fallback_queue.pop(0)
+                    continue
+                time.sleep(min(2 ** attempt, 8))
 
         raise RuntimeError(f"LLM request failed after {attempts_total} attempts: {last_err}")
 

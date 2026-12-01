@@ -18,19 +18,19 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from src.llm import LLMRouter
-from src.main import main as run_folder_pipeline
-from src.phase1_rules import run_phase1
-from src.phase2_impact import (
+from codelift.llm import LLMRouter
+from codelift.main import main as run_folder_pipeline
+from codelift.phase1_rules import run_phase1
+from codelift.phase2_impact import (
     analyze_file,
     ensure_pyright_config,
     merge_baseline_warnings,
     run_pyright_oracle,
 )
-from src.phase3_patcher import patch_file, run_pyright_fast_gate
-from src.phase4_verify import run_phase4
-from src.sandbox import DockerSandbox, capture_baseline, parse_baseline_warnings
-from src.state import AgentState, FileBatch, save_checkpoint
+from codelift.phase3_patcher import patch_file, run_pyright_fast_gate
+from codelift.phase4_verify import run_phase4
+from codelift.sandbox import DockerSandbox, capture_baseline, parse_baseline_warnings
+from codelift.state import AgentState, FileBatch, get_repo_cache_dir, save_checkpoint
 
 console = Console(highlight=False)
 
@@ -84,15 +84,16 @@ def parse_migrate_args(argv: list[str] | None = None) -> tuple[str, str | None, 
     return source_raw, dest_raw, args
 
 
-def _resolve_non_clobber_dest(
-    dest_path: Path, is_dir: bool, overwrite: bool
-) -> tuple[Path, bool]:
-    """Never overwrite an existing destination unless --overwrite; redirect to *_migrated instead."""
-    if not dest_path.exists() or overwrite:
-        return dest_path, False
-    if is_dir:
-        return dest_path.parent / f"{dest_path.name}_migrated", True
-    return dest_path.parent / f"{dest_path.stem}_migrated{dest_path.suffix}", True
+def _resolve_non_clobber_dest(base_dest: Path, allow_overwrite: bool) -> Path:
+    """Never overwrite an existing destination unless --overwrite; redirect to *_migrated_N instead."""
+    if allow_overwrite or not base_dest.exists():
+        return base_dest
+    counter = 1
+    while True:
+        candidate = base_dest.with_name(f"{base_dest.stem}_migrated_{counter}{base_dest.suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
 
 
 def _resolve_changelog(changelog_arg: str) -> Path:
@@ -132,36 +133,80 @@ def _top_level_names(stmt: ast.stmt) -> set[str]:
     return set()
 
 
-def merge_new_code_from_existing(migrated_code: str, existing_code: str) -> str:
-    """Merge top-level imports, definitions, and blocks present in existing_code but absent from migrated_code."""
-    clean_existing = _sanitize_python_source(existing_code)
+def _extract_top_level_defs(source_code: str) -> dict[str, str]:
+    """Extract top-level functions, async functions, classes, and simple variable assignments keyed by symbol name."""
+    clean_source = _sanitize_python_source(source_code)
     try:
-        mig_tree = ast.parse(migrated_code)
+        tree = ast.parse(clean_source)
+    except SyntaxError:
+        return {}
+
+    lines = clean_source.splitlines()
+    defs: dict[str, str] = {}
+    for stmt in tree.body:
+        names = _top_level_names(stmt)
+        if not names:
+            continue
+        decorators = getattr(stmt, "decorator_list", None)
+        if decorators:
+            first_line = min([stmt.lineno] + [d.lineno for d in decorators])
+        else:
+            first_line = stmt.lineno
+        end_line = getattr(stmt, "end_lineno", stmt.lineno)
+        segment = "\n".join(lines[first_line - 1 : end_line])
+        for name in names:
+            defs[name] = segment
+    return defs
+
+
+def merge_new_code_from_existing(migrated_src: str, existing_src: str) -> tuple[str, list[str]]:
+    """Merge top-level imports and non-conflicting definitions from existing_src into migrated_src."""
+    clean_existing = _sanitize_python_source(existing_src)
+    try:
+        mig_tree = ast.parse(migrated_src)
         ex_tree = ast.parse(clean_existing)
     except SyntaxError:
-        return migrated_code
+        return migrated_src, []
+
+    migrated_defs = _extract_top_level_defs(migrated_src)
+    existing_defs = _extract_top_level_defs(clean_existing)
+
+    conflicts: list[str] = []
+    for name, existing_code in existing_defs.items():
+        if name in migrated_defs and migrated_defs[name].strip() != existing_code.strip():
+            conflicts.append(name)
 
     existing_imports: set[str] = set()
-    defined_names: set[str] = set()
+    defined_names: set[str] = set(migrated_defs.keys())
     for stmt in mig_tree.body:
         defined_names.update(_top_level_names(stmt))
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-            seg = ast.get_source_segment(migrated_code, stmt)
+            seg = ast.get_source_segment(migrated_src, stmt)
             if seg:
                 existing_imports.add(seg.strip())
 
     ex_lines = clean_existing.splitlines()
+    new_future_imports: list[str] = []
     new_imports: list[str] = []
-    new_blocks: list[str] = []
+    new_preamble_blocks: list[str] = []  # Classes / globals placed before functions
+    new_func_blocks: list[str] = []      # Functions placed after existing definitions
     last_consumed_line = 0
 
     for stmt in ex_tree.body:
-        start_line = getattr(stmt, "decorator_list", None)
-        if start_line:
-            first_line = min([stmt.lineno] + [d.lineno for d in stmt.decorator_list])
+        decorators = getattr(stmt, "decorator_list", None)
+        if decorators:
+            first_line = min([stmt.lineno] + [d.lineno for d in decorators])
         else:
             first_line = stmt.lineno
         end_line = getattr(stmt, "end_lineno", stmt.lineno)
+
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            seg = "\n".join(ex_lines[first_line - 1 : end_line]).strip()
+            if seg and seg not in existing_imports:
+                existing_imports.add(seg)
+                new_future_imports.append(seg)
+            last_consumed_line = max(last_consumed_line, end_line)
+            continue
 
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
             seg = "\n".join(ex_lines[first_line - 1 : end_line]).strip()
@@ -173,7 +218,6 @@ def merge_new_code_from_existing(migrated_code: str, existing_code: str) -> str:
 
         stmt_names = _top_level_names(stmt)
         if stmt_names and not (stmt_names & defined_names):
-            # Include contiguous preceding comment lines attached to this block
             comment_start = first_line
             while comment_start - 1 > last_consumed_line:
                 prev = ex_lines[comment_start - 2].strip()
@@ -183,26 +227,93 @@ def merge_new_code_from_existing(migrated_code: str, existing_code: str) -> str:
                     break
             block_text = "\n".join(ex_lines[comment_start - 1 : end_line]).rstrip()
             if block_text:
-                new_blocks.append(block_text)
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    new_func_blocks.append(block_text)
+                else:
+                    new_preamble_blocks.append(block_text)
                 defined_names.update(stmt_names)
         last_consumed_line = max(last_consumed_line, end_line)
 
-    if not new_imports and not new_blocks:
-        return migrated_code
+    if not new_future_imports and not new_imports and not new_preamble_blocks and not new_func_blocks:
+        return migrated_src, conflicts
 
-    merged_parts = []
+    mig_lines = migrated_src.splitlines()
+
+    # Locate module docstring, __future__ imports, top imports, and first function in migrated_src
+    docstring_end = 0
+    future_end = 0
+    top_imports_end = 0
+    first_func_start: int | None = None
+
+    for idx, stmt in enumerate(mig_tree.body):
+        s_end = getattr(stmt, "end_lineno", stmt.lineno)
+        if (
+            idx == 0
+            and isinstance(stmt, ast.Expr)
+            and isinstance(stmt.value, ast.Constant)
+            and isinstance(stmt.value.value, str)
+        ):
+            docstring_end = s_end
+            continue
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            future_end = s_end
+            continue
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)) and first_func_start is None:
+            top_imports_end = s_end
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and first_func_start is None:
+            decs = getattr(stmt, "decorator_list", None)
+            first_func_start = min([stmt.lineno] + [d.lineno for d in decs]) if decs else stmt.lineno
+
+    import_insert_line = max(docstring_end, future_end, top_imports_end)
+    preamble_insert_line = (first_func_start - 1) if first_func_start is not None else len(mig_lines)
+    if preamble_insert_line < import_insert_line:
+        preamble_insert_line = import_insert_line
+
+    # Build result preserving docstring + __future__ order
+    out_lines: list[str] = []
+    if new_future_imports:
+        if future_end > 0:
+            out_lines.extend(mig_lines[:future_end])
+            out_lines.extend(new_future_imports)
+            rest_start = future_end
+        elif docstring_end > 0:
+            out_lines.extend(mig_lines[:docstring_end])
+            out_lines.append("")
+            out_lines.extend(new_future_imports)
+            rest_start = docstring_end
+        else:
+            out_lines.extend(new_future_imports)
+            rest_start = 0
+    else:
+        rest_start = 0
+
     if new_imports:
-        merged_parts.append("\n".join(new_imports))
-    merged_parts.append(migrated_code.rstrip())
-    if new_blocks:
-        merged_parts.append("\n\n".join(new_blocks))
+        out_lines.extend(mig_lines[rest_start:import_insert_line])
+        out_lines.extend(new_imports)
+        rest_start = import_insert_line
 
-    candidate = "\n\n".join(part for part in merged_parts if part) + "\n"
+    if new_preamble_blocks:
+        out_lines.extend(mig_lines[rest_start:preamble_insert_line])
+        if out_lines and out_lines[-1].strip():
+            out_lines.append("")
+        out_lines.append("\n\n".join(new_preamble_blocks))
+        out_lines.append("")
+        rest_start = preamble_insert_line
+
+    out_lines.extend(mig_lines[rest_start:])
+    if new_func_blocks:
+        while out_lines and not out_lines[-1].strip():
+            out_lines.pop()
+        out_lines.append("")
+        out_lines.append("\n\n".join(new_func_blocks))
+
+    candidate = "\n".join(out_lines).rstrip() + "\n"
     try:
         ast.parse(candidate)
-        return candidate
+        return candidate, conflicts
     except SyntaxError:
-        return migrated_code
+        return migrated_src, conflicts
 
 
 def _merge_existing_dir_additions(existing_dir: Path, migrated_dir: Path) -> None:
@@ -219,11 +330,19 @@ def _merge_existing_dir_additions(existing_dir: Path, migrated_dir: Path) -> Non
             dest_item.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src_item, dest_item)
         elif src_item.suffix == ".py":
-            merged = merge_new_code_from_existing(
+            existing_content = src_item.read_text(encoding="utf-8")
+            merged, conflicts = merge_new_code_from_existing(
                 dest_item.read_text(encoding="utf-8"),
-                src_item.read_text(encoding="utf-8"),
+                existing_content,
             )
             dest_item.write_text(merged, encoding="utf-8")
+            if conflicts:
+                conflict_file = dest_item.with_name(f"{dest_item.stem}.conflict.py")
+                conflict_file.write_text(existing_content, encoding="utf-8")
+                console.print(
+                    f"[bold yellow]⚠ Merge conflict in {rel} for symbol(s): {', '.join(conflicts)}. "
+                    f"Existing version saved to {conflict_file}[/bold yellow]"
+                )
 
 
 def migrate_single_file(
@@ -255,9 +374,10 @@ def migrate_single_file(
         )
         raise SystemExit(1)
 
+    cache_base_dir = get_repo_cache_dir(_AGENT_ROOT, src_file.resolve())
     router = LLMRouter(
         use_cache=not no_cache,
-        cache_path=_AGENT_ROOT / ".agent_cache" / "llm_cache.json",
+        cache_path=cache_base_dir / "llm_cache.json",
     )
 
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -321,15 +441,17 @@ def migrate_single_file(
                     changelog_path=changelog_path,
                     exec_fn=exec_fn,
                     router=router,
-                    base_dir=_AGENT_ROOT,
+                    base_dir=cache_base_dir,
                 )
 
             with console.status(f"[cyan]Phase 2: Analyzing {src_file.name}...[/cyan]", spinner="dots"):
-                diags = run_pyright_oracle(stage_root, exec_fn=exec_fn).get(src_file.name, [])
+                pyright_ok, diags_map = run_pyright_oracle(stage_root, exec_fn=exec_fn)
+                state.pyright_ok = pyright_ok
+                diags = diags_map.get(src_file.name, [])
                 ctx = analyze_file(staged_file, src_file.name, state.rules, diags)
                 state.file_contexts = {src_file.name: ctx}
                 merge_baseline_warnings(state.file_contexts, state.baseline_warnings, stage_root)
-                save_checkpoint(state, 2, base_dir=_AGENT_ROOT)
+                save_checkpoint(state, 2, base_dir=cache_base_dir)
 
             with console.status(f"[cyan]Phase 3: Migrating {src_file.name}...[/cyan]", spinner="dots"):
                 sdk_roots = {r.target_symbol.split(".")[0].split("(")[0].strip() for r in state.rules if r.target_symbol}
@@ -343,17 +465,20 @@ def migrate_single_file(
                         ctx,
                         state,
                         router,
-                        base_dir=_AGENT_ROOT,
+                        base_dir=cache_base_dir,
                         git_repo_root=src_file.parent,
                     )
                 else:
                     method = "unchanged"
                     migrated_code = staged_file.read_text(encoding="utf-8")
 
+                merge_conflicts: list[str] = []
+                existing_dest_content: str | None = None
                 if existing_dest is not None and existing_dest.is_file():
-                    migrated_code = merge_new_code_from_existing(
+                    existing_dest_content = existing_dest.read_text(encoding="utf-8")
+                    migrated_code, merge_conflicts = merge_new_code_from_existing(
                         migrated_code,
-                        existing_dest.read_text(encoding="utf-8"),
+                        existing_dest_content,
                     )
                     staged_file.write_text(migrated_code, encoding="utf-8")
 
@@ -365,6 +490,11 @@ def migrate_single_file(
                     status="patched",
                     patch_method=method if method in ("codemod", "llm", "hybrid") else "llm",
                 )
+                if merge_conflicts:
+                    single_batch.confidence = "NEEDS REVIEW"
+                    single_batch.review_reasons.append(
+                        f"Merge conflicts with existing destination for symbol(s): {', '.join(merge_conflicts)}"
+                    )
                 state.batches = [single_batch]
 
                 pyright_status = "skipped"
@@ -375,9 +505,15 @@ def migrate_single_file(
                     )
                     migrated_code = staged_file.read_text(encoding="utf-8")
                     ast.parse(migrated_code)
-                    pyright_status = "clean ✓" if type_clean else f"{rem_errs} warning/error(s)"
+                    if not type_clean and rem_errs < 0:
+                        pyright_status = "oracle failed ✗"
+                        single_batch.confidence = "NEEDS REVIEW"
+                        if "Pyright oracle failed" not in single_batch.review_reasons:
+                            single_batch.review_reasons.append("Pyright oracle failed")
+                    else:
+                        pyright_status = "clean ✓" if type_clean else f"{rem_errs} warning/error(s)"
 
-                save_checkpoint(state, 3, base_dir=_AGENT_ROOT)
+                save_checkpoint(state, 3, base_dir=cache_base_dir)
 
                 has_tests = "def test_" in migrated_code or any(
                     p.name.startswith("test_") or p.name.endswith("_test.py")
@@ -389,24 +525,53 @@ def migrate_single_file(
                         state=state,
                         exec_fn=exec_fn,
                         router=router,
-                        base_dir=_AGENT_ROOT,
+                        base_dir=cache_base_dir,
                         test_targets=explicit_targets,
                     )
                     migrated_code = staged_file.read_text(encoding="utf-8")
                     ast.parse(migrated_code)
                     if exec_fn is not None:
-                        _, rem_after_p4 = run_pyright_fast_gate(
+                        type_clean_p4, rem_after_p4 = run_pyright_fast_gate(
                             single_batch, stage_root, state, exec_fn, router
                         )
                         migrated_code = staged_file.read_text(encoding="utf-8")
                         ast.parse(migrated_code)
-                        pyright_status = "clean ✓" if rem_after_p4 == 0 else f"{rem_after_p4} warning/error(s)"
+                        if not type_clean_p4 and rem_after_p4 < 0:
+                            pyright_status = "oracle failed ✗"
+                            single_batch.confidence = "NEEDS REVIEW"
+                            if "Pyright oracle failed" not in single_batch.review_reasons:
+                                single_batch.review_reasons.append("Pyright oracle failed")
+                        else:
+                            pyright_status = "clean ✓" if type_clean_p4 else f"{rem_after_p4} warning/error(s)"
+                else:
+                    single_batch.status = "patched"
+                    single_batch.confidence = "NEEDS REVIEW"
+                    if not has_tests:
+                        skip_reason = "Verification NOT RUN: no tests discovered"
+                    elif exec_fn is None:
+                        skip_reason = "Verification NOT RUN: no tests discovered (sandbox unavailable)"
+                    else:
+                        skip_reason = "Verification NOT RUN: no target SDK references discovered"
+                    if skip_reason not in single_batch.review_reasons:
+                        single_batch.review_reasons.append(skip_reason)
+                    save_checkpoint(state, 3, base_dir=cache_base_dir)
 
             dest_file.parent.mkdir(parents=True, exist_ok=True)
             dest_file.write_text(migrated_code, encoding="utf-8")
+            conflict_file: Path | None = None
+            if merge_conflicts and existing_dest_content is not None:
+                conflict_file = dest_file.with_name(f"{dest_file.stem}.conflict.py")
+                conflict_file.write_text(existing_dest_content, encoding="utf-8")
         finally:
             if sandbox is not None:
                 sandbox.stop()
+
+    final_batch = state.batches[0] if state.batches else single_batch
+    if final_batch.confidence == "HIGH CONFIDENCE":
+        verification_status = f"[bold green]{final_batch.confidence}[/bold green]"
+    else:
+        reasons_text = "; ".join(final_batch.review_reasons) if final_batch.review_reasons else "Manual review recommended"
+        verification_status = f"[bold yellow]{final_batch.confidence}[/bold yellow] ({reasons_text})"
 
     warnings_count = sum(len(cs.deprecation_warnings) for cs in state.file_contexts.get(src_file.name, ctx).call_sites)
     elapsed = time.time() - start_time
@@ -421,6 +586,9 @@ def migrate_single_file(
     table.add_row("Learned Fixes Recorded", str(len(state.learned_fixes)))
     table.add_row("Syntax Gate (ast.parse)", "Passed ✓")
     table.add_row("Typecheck Gate (pyright)", pyright_status)
+    table.add_row("Verification Status", verification_status)
+    if conflict_file is not None:
+        table.add_row("Merge Conflict Backup", str(conflict_file))
     table.add_row("Tokens / Cost", f"{state.total_tokens_in + state.total_tokens_out:,} (${state.total_cost_usd:.4f})")
     table.add_row("Elapsed Time", f"{elapsed:.2f}s")
     console.print(table)
@@ -443,7 +611,8 @@ def entrypoint(argv: list[str] | None = None) -> None:
             if dest_raw is not None
             else (src_path.parent / f"migrated_{src_path.name}")
         )
-        dest_path, redirected = _resolve_non_clobber_dest(raw_dest, is_dir=True, overwrite=args.overwrite)
+        dest_path = _resolve_non_clobber_dest(raw_dest, args.overwrite)
+        redirected = dest_path != raw_dest
         extra_note = (
             f"\n[bold white]Existing Target (Untouched):[/bold white] [yellow]{raw_dest}[/yellow]"
             if redirected
@@ -463,7 +632,7 @@ def entrypoint(argv: list[str] | None = None) -> None:
             repo_path=src_path,
             output_path=dest_path,
             in_place=False,
-            overwrite=args.overwrite or redirected,
+            overwrite=args.overwrite,
             changelog=changelog_path,
             target_sdk=args.target_sdk,
             from_phase=None,
@@ -479,7 +648,8 @@ def entrypoint(argv: list[str] | None = None) -> None:
         )
         if raw_dest.exists() and raw_dest.is_dir():
             raw_dest = raw_dest / src_path.name
-        dest_path, redirected = _resolve_non_clobber_dest(raw_dest, is_dir=False, overwrite=args.overwrite)
+        dest_path = _resolve_non_clobber_dest(raw_dest, args.overwrite)
+        redirected = dest_path != raw_dest
         extra_note = (
             f"\n[bold white]Existing Target (Untouched):[/bold white] [yellow]{raw_dest}[/yellow]"
             if redirected
@@ -500,7 +670,7 @@ def entrypoint(argv: list[str] | None = None) -> None:
             dest_file=dest_path,
             changelog_path=changelog_path,
             target_sdk=args.target_sdk,
-            overwrite=args.overwrite or redirected,
+            overwrite=args.overwrite,
             no_cache=args.no_cache,
             existing_dest=raw_dest if (redirected and raw_dest.is_file()) else None,
         )

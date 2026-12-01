@@ -6,7 +6,7 @@ import subprocess
 from typing import Any
 import jinja2
 
-from src.state import AgentState
+from codelift.state import AgentState, resolve_cache_dir
 
 
 def compute_scorecard(state: AgentState, elapsed_seconds: float) -> dict[str, Any]:
@@ -122,7 +122,7 @@ def render_audit_report(
     unified_diff = get_unified_diff(repo_root)
 
     template_str = template_path.read_text(encoding="utf-8")
-    template = jinja2.Template(template_str)
+    template = jinja2.Template(template_str, trim_blocks=True, lstrip_blocks=True)
 
     overall_status = "SUCCESS" if scorecard["regressions"] == 0 else "FAILED"
 
@@ -139,7 +139,7 @@ def render_audit_report(
     report_output = repo_root / "audit_report.md"
     report_output.write_text(report_markdown, encoding="utf-8")
 
-    cache_output = Path(base_dir) / ".agent_cache" / "audit_report.md"
+    cache_output = resolve_cache_dir(base_dir) / "audit_report.md"
     cache_output.parent.mkdir(parents=True, exist_ok=True)
     cache_output.write_text(report_markdown, encoding="utf-8")
 

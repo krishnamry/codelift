@@ -4,8 +4,8 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from src.llm import LLMRouter
-from src.state import AgentState, MigrationRule, save_checkpoint
+from codelift.llm import LLMRouter
+from codelift.state import AgentState, MigrationRule, save_checkpoint
 
 EXTRACTION_SYSTEM_PROMPT = """You are an expert compiler and SDK migration engineer.
 Your task is to parse SDK migration documentation into structured, machine-executable migration rules.

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 import networkx as nx
 
-from src.state import (
+from codelift.state import (
     AgentState,
     CallSite,
     DeprecationSignal,
@@ -47,10 +47,10 @@ def _normalize_repo_rel_path(file_path: str, repo_path: Path) -> str:
 def run_pyright_oracle(
     repo_path: Path | str,
     exec_fn: Optional[Any] = None,
-) -> dict[str, list[dict[str, Any]]]:
+) -> tuple[bool, dict[str, list[dict[str, Any]]]]:
     """Execute pyright against target repository and parse generalDiagnostics."""
     if exec_fn is None:
-        return {}
+        return True, {}
 
     repo = Path(repo_path)
     ensure_pyright_config(repo)
@@ -65,19 +65,48 @@ def run_pyright_oracle(
 
     diagnostics_by_file: dict[str, list[dict[str, Any]]] = {}
     try:
+        if not isinstance(output, str):
+            return False, {}
         # Pyright may print some banners; locate JSON object start
         json_start = output.find("{")
-        if json_start != -1:
-            data, _ = json.JSONDecoder().raw_decode(output, json_start)
-            general = data.get("generalDiagnostics", [])
-            for diag in general:
-                file_path = diag.get("file", "")
-                rel_path = _normalize_repo_rel_path(file_path, repo)
-                diagnostics_by_file.setdefault(rel_path, []).append(diag)
+        if json_start == -1:
+            return False, {}
+        data, _ = json.JSONDecoder().raw_decode(output, json_start)
+        if not isinstance(data, dict):
+            return False, {}
+        raw_general = data.get("generalDiagnostics")
+        has_valid_diags = isinstance(raw_general, list) and len(raw_general) > 0
+        if exit_code not in (0, 1) and not has_valid_diags:
+            return False, {}
+        general = raw_general if isinstance(raw_general, list) else []
+        for diag in general:
+            file_path = diag.get("file", "")
+            rel_path = _normalize_repo_rel_path(file_path, repo)
+            diagnostics_by_file.setdefault(rel_path, []).append(diag)
     except Exception:
-        pass
+        return False, {}
 
-    return diagnostics_by_file
+    return True, diagnostics_by_file
+
+
+def _resolve_symbol(symbol_name: str, import_aliases: dict[str, str]) -> str:
+    """Resolve leading symbol or module alias using recorded import aliases."""
+    head, *rest = symbol_name.split(".")
+    if head in import_aliases:
+        return ".".join([import_aliases[head], *rest])
+    return symbol_name
+
+
+def _matches_rule(resolved_symbol: str, target_symbol: str) -> bool:
+    """Return True if resolved_symbol matches target_symbol cleanly without substring false positives."""
+    target = target_symbol.split("(")[0].strip()
+    if not target:
+        return False
+    return (
+        resolved_symbol == target
+        or resolved_symbol.startswith(f"{target}.")
+        or resolved_symbol.endswith(f".{target}")
+    )
 
 
 def _get_node_attribute_name(node: ast.AST) -> str:
@@ -118,9 +147,13 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
         stmt = ast.get_source_segment(self.source_code, node) or f"from {node.module} import ..."
         self.imports.append(stmt)
         for alias in node.names:
+            if alias.name == "*":
+                continue
             full_name = f"{node.module}.{alias.name}" if node.module else alias.name
             if alias.asname:
                 self.import_aliases[alias.asname] = full_name
+            else:
+                self.import_aliases[alias.name] = full_name
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -146,15 +179,10 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
 
     def _check_symbol_match(self, symbol_name: str, node: ast.AST) -> None:
         """Check if symbol_name matches any MigrationRule target_symbol."""
+        resolved_symbol = _resolve_symbol(symbol_name, self.import_aliases)
         matched_rule_ids = []
         for r in self.rules:
-            target = r.target_symbol.split("(")[0].strip()
-            if not target:
-                continue
-            # Match directly or via alias
-            if symbol_name == target or symbol_name.endswith(f".{target}"):
-                matched_rule_ids.append(r.rule_id)
-            elif target in symbol_name:
+            if _matches_rule(resolved_symbol, r.target_symbol):
                 matched_rule_ids.append(r.rule_id)
 
         if matched_rule_ids:
@@ -488,7 +516,8 @@ def run_phase2(
 ) -> AgentState:
     """Execute Phase 2: Static Oracle (Pyright), AST Extraction, and SCC Ordering."""
     repo_root = (Path(base_dir) / state.repo_path).resolve()
-    diagnostics_by_file = run_pyright_oracle(repo_root, exec_fn=exec_fn)
+    pyright_ok, diagnostics_by_file = run_pyright_oracle(repo_root, exec_fn=exec_fn)
+    state.pyright_ok = pyright_ok
 
     py_files = discover_python_files(repo_root)
 
@@ -503,6 +532,10 @@ def run_phase2(
 
     state.file_contexts = file_contexts
     state.batches = compute_cycle_safe_batches(repo_root, py_files)
+    if not pyright_ok:
+        for batch in state.batches:
+            if "Pyright oracle failed" not in batch.review_reasons:
+                batch.review_reasons.append("Pyright oracle failed")
 
     save_checkpoint(state, 2, base_dir=base_dir)
     return state

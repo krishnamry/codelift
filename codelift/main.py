@@ -24,6 +24,7 @@ if str(_AGENT_ROOT) not in sys.path:
 
 from rich.console import Console
 from rich.layout import Layout
+from rich.markup import escape
 from rich.panel import Panel
 from rich.progress import (
     BarColumn,
@@ -36,14 +37,20 @@ from rich.table import Table
 from rich.text import Text
 import typer
 
-from src.llm import LLMRouter
-from src.phase1_rules import run_phase1
-from src.phase2_impact import run_phase2
-from src.phase3_patcher import run_phase3
-from src.phase4_verify import run_phase4
-from src.report import compute_scorecard, render_audit_report
-from src.sandbox import DockerSandbox, capture_baseline
-from src.state import AgentState, load_checkpoint, save_checkpoint
+from codelift.llm import LLMRouter
+from codelift.phase1_rules import run_phase1
+from codelift.phase2_impact import run_phase2
+from codelift.phase3_patcher import run_phase3
+from codelift.phase4_verify import run_phase4
+from codelift.report import compute_scorecard, render_audit_report
+from codelift.sandbox import DockerSandbox, capture_baseline
+from codelift.state import (
+    AgentState,
+    get_repo_cache_dir,
+    load_checkpoint,
+    resolve_cache_dir,
+    save_checkpoint,
+)
 
 app = typer.Typer(
     name="hybrid-migration-agent",
@@ -86,13 +93,13 @@ def render_header(
 
     grid.add_row(
         "Target Repository:",
-        f"[cyan]{repo_path}[/cyan]",
+        f"[cyan]{escape(str(repo_path))}[/cyan]",
         "Target SDK:",
-        f"[bold green]{target_sdk}[/bold green]",
+        f"[bold green]{escape(target_sdk)}[/bold green]",
     )
     grid.add_row(
         "Changelog Path:",
-        f"[cyan]{changelog}[/cyan]",
+        f"[cyan]{escape(str(changelog))}[/cyan]",
         "Execution Flow:",
         (
             f"[bold magenta]Resume Phase {from_phase}[/bold magenta]"
@@ -140,7 +147,7 @@ def run_phase_0_ui(
     table.add_column("Value", style="cyan")
 
     sandbox_mode = (
-        f"[bold green]Active Container ({sandbox.container.short_id if sandbox.container else 'N/A'})[/bold green]"
+        f"[bold green]Active Container ({escape(sandbox.container.short_id) if sandbox.container else 'N/A'})[/bold green]"
         if sandbox.container
         else "[bold yellow]Local Fallback Mode[/bold yellow]"
     )
@@ -229,10 +236,10 @@ def run_phase_1_ui(
             )
 
         rules_table.add_row(
-            r.rule_id,
-            r.target_symbol,
-            r.replacement_symbol or "[dim]None[/dim]",
-            r.change_type,
+            escape(r.rule_id),
+            escape(r.target_symbol),
+            escape(r.replacement_symbol) if r.replacement_symbol else "[dim]None[/dim]",
+            escape(r.change_type),
             det_badge,
             ver_badge,
         )
@@ -291,7 +298,7 @@ def run_phase_2_ui(
         total_call_sites += len(ctx.call_sites)
         total_globals += len(ctx.module_globals)
         globals_str = (
-            ", ".join(ctx.module_globals) if ctx.module_globals else "[dim]None[/dim]"
+            escape(", ".join(ctx.module_globals)) if ctx.module_globals else "[dim]None[/dim]"
         )
 
         sites_summary = []
@@ -303,16 +310,16 @@ def run_phase_2_ui(
             total_pyright += len(cs.pyright_errors)
 
         sites_str = (
-            ", ".join(sites_summary) if sites_summary else "[dim]No call sites[/dim]"
+            escape(", ".join(sites_summary)) if sites_summary else "[dim]No call sites[/dim]"
         )
-        rules_str = ", ".join(sorted(rule_ids)) if rule_ids else "[dim]None[/dim]"
+        rules_str = escape(", ".join(sorted(rule_ids))) if rule_ids else "[dim]None[/dim]"
         pyright_str = (
             f"[bold red]{total_pyright} errors[/bold red]"
             if total_pyright > 0
             else "[green]0[/green]"
         )
 
-        cs_table.add_row(rel_path, globals_str, sites_str, rules_str, pyright_str)
+        cs_table.add_row(escape(rel_path), globals_str, sites_str, rules_str, pyright_str)
 
     console.print(cs_table)
 
@@ -333,14 +340,14 @@ def run_phase_2_ui(
             if b.batch_id == 1
             else ("Root Caller (Last)" if b.batch_id == len(state.batches) else "Intermediate")
         )
-        files_str = ", ".join(b.files)
+        files_str = escape(", ".join(b.files))
         if len(b.files) > 1:
             files_str = (
                 f"[bold red]Circular Import SCC ({len(b.files)} files):[/bold red] {files_str}"
             )
 
         batch_table.add_row(
-            f"Batch {b.batch_id}", files_str, order_desc, f"[yellow]{b.status}[/yellow]"
+            f"Batch {b.batch_id}", files_str, order_desc, f"[yellow]{escape(b.status)}[/yellow]"
         )
 
     console.print(batch_table)
@@ -411,12 +418,23 @@ def run_phase_3_ui(
         else:
             engine_str = "[dim]Unchanged[/dim]"
 
+        if (
+            state.pyright_ok
+            and b.status in ("type_checked", "verified")
+            and not any("Pyright" in r for r in b.review_reasons)
+        ):
+            typecheck_str = "[bold green]pyright ✓[/bold green]"
+        elif not state.pyright_ok or any("Pyright oracle failed" in r for r in b.review_reasons):
+            typecheck_str = "[bold red]pyright ✗ (oracle failed)[/bold red]"
+        else:
+            typecheck_str = "[bold yellow]pyright ✗ (errors)[/bold yellow]"
+
         patch_table.add_row(
             f"Batch {b.batch_id}",
-            ", ".join(b.files),
+            escape(", ".join(b.files)),
             engine_str,
             "[bold green]ast.parse ✓[/bold green]",
-            "[bold green]pyright ✓[/bold green]",
+            typecheck_str,
             f"migrate: batch {b.batch_id} ✓",
         )
 
@@ -485,15 +503,15 @@ def run_phase_4_ui(
             else "[green]0 (Pass@1)[/green]"
         )
         notes = (
-            "; ".join(b.review_reasons)
+            escape("; ".join(b.review_reasons))
             if b.review_reasons
             else "All tests and fast gates passed cleanly"
         )
 
         ver_table.add_row(
             f"Batch {b.batch_id}",
-            ", ".join(b.files),
-            b.patch_method or "none",
+            escape(", ".join(b.files)),
+            escape(b.patch_method or "none"),
             retries_str,
             conf_badge,
             notes,
@@ -590,12 +608,12 @@ def render_audit_ui(
 
     repo_root = (base_dir / state.repo_path).resolve()
     report_path = repo_root / "audit_report.md"
-    cache_report_path = base_dir / ".agent_cache" / "audit_report.md"
+    cache_report_path = resolve_cache_dir(base_dir) / "audit_report.md"
 
     report_panel = Panel(
         f"[bold green]✔ Migration Completed Successfully![/bold green]\n\n"
-        f"📄 [bold white]Audit Report Generated at:[/bold white] [cyan]{report_path.resolve()}[/cyan]\n"
-        f"💾 [bold white]Audit Report Cached at:[/bold white]    [cyan]{cache_report_path.resolve()}[/cyan]\n\n"
+        f"📄 [bold white]Audit Report Generated at:[/bold white] [cyan]{escape(str(report_path.resolve()))}[/cyan]\n"
+        f"💾 [bold white]Audit Report Cached at:[/bold white]    [cyan]{escape(str(cache_report_path.resolve()))}[/cyan]\n\n"
         f"[italic white]The generated audit report contains comprehensive file-by-file risk badges, confidence scoring, "
         f"cost attribution, and complete unified git diffs between pre-migration baseline and HEAD.[/italic white]",
         border_style="green",
@@ -633,6 +651,16 @@ def ensure_clean_git_tree(repo_root: Path, console: Console) -> None:
             )
     except Exception:
         pass
+
+
+def _validate_output_path(source_repo: Path, output_path: Path) -> None:
+    """Reject output paths that equal, contain, or are nested inside source_repo."""
+    src = source_repo.resolve()
+    dst = output_path.resolve()
+    if dst == src or src in dst.parents or dst in src.parents:
+        raise ValueError(
+            f"Refusing unsafe output path '{dst}': overlaps with source repo '{src}'."
+        )
 
 
 @app.command()
@@ -684,7 +712,6 @@ def main(
     """Execute the Hybrid Deterministic + Agentic API Migration Agent."""
     start_time = time.time()
     cwd_dir = Path.cwd().resolve()
-    cache_base_dir = _AGENT_ROOT
     source_repo_root = (cwd_dir / repo_path).resolve()
     resolved_changelog = (cwd_dir / changelog).resolve()
     if not resolved_changelog.exists():
@@ -705,20 +732,24 @@ def main(
 
     if output_path is not None:
         resolved_output_root = (cwd_dir / output_path).resolve()
-        if resolved_output_root == source_repo_root:
-            console.print("[bold red]Error:[/bold red] `--output-path` must be different from `--repo-path`.")
+        try:
+            _validate_output_path(source_repo_root, resolved_output_root)
+        except ValueError as e:
+            console.print(f"[bold red]Error:[/bold red] {escape(str(e))}")
             raise typer.Exit(code=1)
         if from_phase is None or from_phase == 0:
             if resolved_output_root.exists():
                 if not overwrite:
                     console.print(
-                        f"[bold red]Error:[/bold red] Output path already exists: {resolved_output_root}. Pass `--overwrite` to replace it."
+                        f"[bold red]Error:[/bold red] Output path already exists: {escape(str(resolved_output_root))}. Pass `--overwrite` to replace it."
                     )
                     raise typer.Exit(code=1)
                 shutil.rmtree(resolved_output_root)
             shutil.copytree(source_repo_root, resolved_output_root)
         effective_repo_path = output_path
         resolved_repo_root = resolved_output_root
+
+    cache_base_dir = get_repo_cache_dir(_AGENT_ROOT, resolved_repo_root)
 
     # Dirty-Tree Guard before running migration or git checkout rollbacks
     if from_phase is None or from_phase == 0:
@@ -742,7 +773,7 @@ def main(
         docker_status = "[bold yellow]Local Execution Fallback[/bold yellow]"
         console.print(
             Panel(
-                f"[yellow]⚠️ Docker unavailable: {e}\nFalling back to local execution environment.[/yellow]",
+                f"[yellow]⚠️ Docker unavailable: {escape(str(e))}\nFalling back to local execution environment.[/yellow]",
                 title="[bold yellow]Docker Notice[/bold yellow]",
                 border_style="yellow",
             )
@@ -762,7 +793,7 @@ def main(
     # LLM Router initialization with deterministic disk cache
     router = LLMRouter(
         use_cache=not no_cache,
-        cache_path=cache_base_dir / ".agent_cache" / "llm_cache.json",
+        cache_path=cache_base_dir / "llm_cache.json",
     )
     if not router.api_key:
         console.print(
@@ -781,16 +812,17 @@ def main(
 
     if from_phase is not None and from_phase > 0:
         prev_phase = from_phase - 1
+        checkpoint_display = escape(str(resolve_cache_dir(cache_base_dir) / f"state_phase{prev_phase}.json"))
         try:
             state = load_checkpoint(prev_phase, base_dir=cache_base_dir)
             console.print(
                 f"[bold green]✔ Successfully loaded checkpoint for Phase {from_phase}:[/bold green] "
-                f"[cyan].agent_cache/state_phase{prev_phase}.json[/cyan]\n"
+                f"[cyan]{checkpoint_display}[/cyan]\n"
             )
         except FileNotFoundError:
             if from_phase == 1:
                 console.print(
-                    "[yellow]⚠️ Checkpoint .agent_cache/state_phase0.json not found. "
+                    f"[yellow]⚠️ Checkpoint {checkpoint_display} not found. "
                     "Initializing fresh state and executing Phase 0 baseline capture...[/yellow]\n"
                 )
                 start_phase = 0
@@ -798,7 +830,7 @@ def main(
             else:
                 console.print(
                     Panel(
-                        f"[bold red]Error: Checkpoint file '.agent_cache/state_phase{prev_phase}.json' does not exist.[/bold red]\n\n"
+                        f"[bold red]Error: Checkpoint file '{checkpoint_display}' does not exist.[/bold red]\n\n"
                         f"Please run phase {prev_phase} first or run without `--from-phase` to start from Phase 0.",
                         title="[bold red]Checkpoint Missing[/bold red]",
                         border_style="red",

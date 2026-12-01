@@ -2,6 +2,7 @@
 
 import ast
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,37 +12,49 @@ from unittest.mock import MagicMock, patch
 
 from rich.console import Console
 
-from src.llm import GEMINI_OPENAI_BASE_URL, LLMResponse, LLMRouter
-from src.main import ensure_clean_git_tree
-from src.migrate_cli import (
+from codelift.llm import (
+    GEMINI_OPENAI_BASE_URL,
+    OPENAI_BASE_URL,
+    OPENROUTER_BASE_URL,
+    LLMResponse,
+    LLMRouter,
+)
+from codelift.main import _validate_output_path, ensure_clean_git_tree
+from codelift.migrate_cli import (
     _resolve_non_clobber_dest,
     merge_new_code_from_existing,
     parse_migrate_args,
 )
-from src.phase2_impact import (
+from codelift.phase2_impact import (
     analyze_file,
     compute_cycle_safe_batches,
     discover_python_files,
     ensure_pyright_config,
     merge_baseline_warnings,
     run_phase2,
+    run_pyright_oracle,
 )
-from src.phase3_patcher import (
+from codelift.phase3_patcher import (
+    SEARCH_REPLACE_PATTERN,
     apply_narrow_codemod,
     apply_search_replace_patch,
     get_git_style_examples,
     patch_file,
+    run_phase3,
+    run_pyright_fast_gate,
 )
-from src.phase4_verify import (
+from codelift.phase4_verify import (
     compute_error_hash,
     parse_coverage_json,
     parse_pytest_coverage,
     parse_pytest_failures,
     parse_pytest_json_report,
+    run_full_tests,
     run_phase4,
 )
-from src.sandbox import capture_baseline
-from src.state import (
+from codelift.report import render_audit_report
+from codelift.sandbox import DockerSandbox, capture_baseline, parse_baseline_warnings
+from codelift.state import (
     AgentState,
     CallSite,
     DeprecationSignal,
@@ -49,6 +62,7 @@ from src.state import (
     FileContext,
     LearnedFix,
     MigrationRule,
+    get_repo_cache_dir,
     load_checkpoint,
     save_checkpoint,
 )
@@ -166,8 +180,10 @@ class TestPhase2SCCOrdering(unittest.TestCase):
 class TestPhase4SelfHealingAndGuards(unittest.TestCase):
     def test_error_hash_normalization(self):
         tb1 = "Object <Foo at 0x7f8b9c123450> failed in 0.12s at file.py:10:"
-        tb2 = "Object <Foo at 0x7f1122334455> failed in 0.99s at file.py:12:"
+        tb2 = "Object <Foo at 0x7f1122334455> failed in 0.99s at file.py:10:"
+        tb_diff_line = "Object <Foo at 0x7f1122334455> failed in 0.99s at file.py:12:"
         self.assertEqual(compute_error_hash(tb1), compute_error_hash(tb2))
+        self.assertNotEqual(compute_error_hash(tb1), compute_error_hash(tb_diff_line))
 
     def test_pytest_parsing(self):
         out = (
@@ -294,7 +310,9 @@ class TestPhase4SelfHealingAndGuards(unittest.TestCase):
 
             updated = run_phase4(state, exec_fn=lambda cmd: identical_err, router=mock_router, base_dir=base)
             self.assertEqual(updated.batches[0].status, "failed")
-            self.assertEqual(updated.batches[0].retries, 1)
+            self.assertEqual(updated.batches[0].retries, 2)
+            self.assertEqual(mock_router.complete.call_args_list[0].kwargs["model_tier"], "flash")
+            self.assertEqual(mock_router.complete.call_args_list[1].kwargs["model_tier"], "pro")
             self.assertTrue(any("loop broken" in r.lower() for r in updated.batches[0].review_reasons))
 
     def test_pytest_json_report_and_cov_json_parsing(self):
@@ -356,13 +374,16 @@ class TestLLMRouterCacheAndDirtyGuard(unittest.TestCase):
                 "usage": {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.001},
             }
 
-            with patch("src.llm.requests.post", return_value=mock_resp) as post_mock:
-                router = LLMRouter(api_key="test-key", use_cache=True, cache_path=cache_file)
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch("codelift.llm.requests.post", return_value=mock_resp) as post_mock,
+            ):
+                router = LLMRouter(api_key="AQ.test-key", use_cache=True, cache_path=cache_file)
                 r1 = router.complete("prompt-1", model_tier="flash")
                 self.assertFalse(r1.cached)
                 self.assertEqual(post_mock.call_count, 1)
 
-                # Replay with no API key required on cache hit
+                # Replay with no API key required on cache hit (same default gemini provider)
                 router2 = LLMRouter(api_key=None, use_cache=True, cache_path=cache_file)
                 r2 = router2.complete("prompt-1", model_tier="flash")
                 self.assertTrue(r2.cached)
@@ -371,7 +392,7 @@ class TestLLMRouterCacheAndDirtyGuard(unittest.TestCase):
                 self.assertEqual(post_mock.call_count, 1)
 
                 # Bypass when use_cache=False
-                router3 = LLMRouter(api_key="test-key", use_cache=False, cache_path=cache_file)
+                router3 = LLMRouter(api_key="AQ.test-key", use_cache=False, cache_path=cache_file)
                 r3 = router3.complete("prompt-1", model_tier="flash")
                 self.assertFalse(r3.cached)
                 self.assertEqual(post_mock.call_count, 2)
@@ -429,18 +450,19 @@ class TestLLMRouterCacheAndDirtyGuard(unittest.TestCase):
             root = Path(td)
             v2_file = root / "v2.py"
             v2_file.write_text("x = 1\n", encoding="utf-8")
-            resolved_f, redir_f = _resolve_non_clobber_dest(v2_file, is_dir=False, overwrite=False)
-            self.assertTrue(redir_f)
-            self.assertEqual(resolved_f, root / "v2_migrated.py")
+            resolved_f = _resolve_non_clobber_dest(v2_file, allow_overwrite=False)
+            self.assertEqual(resolved_f, root / "v2_migrated_1.py")
+            resolved_f.write_text("x = 2\n", encoding="utf-8")
+            resolved_f2 = _resolve_non_clobber_dest(v2_file, allow_overwrite=False)
+            self.assertEqual(resolved_f2, root / "v2_migrated_2.py")
 
             v2_dir = root / "cgpt_v2"
             v2_dir.mkdir()
-            resolved_d, redir_d = _resolve_non_clobber_dest(v2_dir, is_dir=True, overwrite=False)
-            self.assertTrue(redir_d)
-            self.assertEqual(resolved_d, root / "cgpt_v2_migrated")
+            resolved_d = _resolve_non_clobber_dest(v2_dir, allow_overwrite=False)
+            self.assertEqual(resolved_d, root / "cgpt_v2_migrated_1")
 
     def test_merge_new_code_from_existing_preserves_additions(self):
-        src_code = "def old_fn():\n    return 1\n"
+        src_code = '"""Module doc."""\nfrom __future__ import annotations\n\ndef old_fn():\n    return 1\n'
         existing_code = (
             "\\from dataclasses import dataclass\n"
             "import uuid\n\n"
@@ -449,12 +471,17 @@ class TestLLMRouterCacheAndDirtyGuard(unittest.TestCase):
             "def v2_audit_hook(order_id: str) -> str:\n"
             "    return order_id\n"
         )
-        merged = merge_new_code_from_existing(src_code, existing_code)
+        merged, conflicts = merge_new_code_from_existing(src_code, existing_code)
         ast.parse(merged)
+        self.assertEqual(conflicts, [])
         self.assertIn("from dataclasses import dataclass", merged)
         self.assertIn("class GSTCalculator:", merged)
         self.assertIn("def v2_audit_hook", merged)
         self.assertIn("def old_fn():", merged)
+        # Docstring stays at top, imports stay after __future__, class precedes functions
+        self.assertTrue(merged.lstrip().startswith('"""Module doc."""'))
+        self.assertLess(merged.index("from __future__"), merged.index("from dataclasses"))
+        self.assertLess(merged.index("class GSTCalculator:"), merged.index("def old_fn():"))
 
 
 class TestContextUpgrades(unittest.TestCase):
@@ -788,11 +815,8 @@ class TestContextUpgrades(unittest.TestCase):
                 cost_usd=0.0,
                 model="flash",
             )
-            outs = iter([
-                (1, 'File "/workspace/service_a.py", line 4\nFAILED test_suite.py::test_ok\n'),
-                (1, 'File "/workspace/service_a.py", line 4\nFAILED test_suite.py::test_ok\n'),
-            ])
-            run_phase4(st_p4, exec_fn=lambda cmd: next(outs), router=heal_router, base_dir=base)
+            err_out = (1, 'File "/workspace/service_a.py", line 4\nFAILED test_suite.py::test_ok\n')
+            run_phase4(st_p4, exec_fn=lambda cmd: err_out, router=heal_router, base_dir=base)
             self.assertIn("assert get_a() == '1'", (repo / "test_suite.py").read_text(encoding="utf-8"))
 
     def test_migrate_single_file_uses_warnings_git_and_learned_fixes(self):
@@ -901,7 +925,7 @@ class TestContextUpgrades(unittest.TestCase):
                 ),
             ]
 
-            from src import migrate_cli
+            from codelift import migrate_cli
 
             with (
                 patch.object(migrate_cli, "_AGENT_ROOT", agent_cache_root),
@@ -922,6 +946,252 @@ class TestContextUpgrades(unittest.TestCase):
             phase3_prompt = fake_router.complete.call_args_list[1].kwargs["prompt"]
             self.assertIn("Deprecation warnings: openai.Completion is deprecated", phase3_prompt)
             self.assertIn("PRIOR IN-REPO MIGRATION EXAMPLES:", phase3_prompt)
+
+
+class TestReliabilityAndSecurityFixes(unittest.TestCase):
+    def test_pytest_infra_failure_never_passes_phase4_and_empty_batches_guarded(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+
+            # run_full_tests injects synthetic failure on non-zero exit with empty failures
+            code, tb, failures, _ = run_full_tests(lambda cmd: (124, "timed out"))
+            self.assertEqual(code, 124)
+            self.assertIn("__pytest_infra_failure_exit_124__", failures)
+
+            # run_phase4 with empty state.batches guards target_batch and does not mark verified
+            state = AgentState(repo_path="repo", target_sdk="openai>=1.0.0", batches=[])
+            mock_router = MagicMock()
+            mock_router.complete.return_value = LLMResponse(
+                content="no patch", tokens_in=1, tokens_out=1, cost_usd=0.0, model="flash"
+            )
+            updated = run_phase4(state, exec_fn=lambda cmd: (124, "timed out"), router=mock_router, base_dir=base)
+            self.assertEqual(len(updated.batches), 1)
+            self.assertEqual(updated.batches[0].status, "failed")
+
+    def test_local_fallback_sandbox_error_and_path_translation(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            with patch("codelift.sandbox.docker.from_env", side_effect=RuntimeError("no daemon")):
+                sb = DockerSandbox(repo_path=repo, auto_start=True)
+            self.assertEqual(sb.mode, "local_fallback")
+            self.assertIn("RuntimeError: no daemon", sb.start_error or "")
+
+            res = sb.run(["/opt/venv-new/bin/python", "-c", "import sys; print('/workspace/ok')"])
+            self.assertEqual(res.exit_code, 0)
+            self.assertIn(f"{repo}/ok", res.stdout)
+
+            res_missing = sb.run(["/opt/venv-new/bin/nonexistent_tool_xyz_123"])
+            self.assertEqual(res_missing.exit_code, 127)
+
+    def test_validate_output_path_blocks_overlaps(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "repo"
+            src.mkdir()
+            inside = src / "sub"
+            inside.mkdir()
+            with self.assertRaises(ValueError):
+                _validate_output_path(src, src)
+            with self.assertRaises(ValueError):
+                _validate_output_path(src, inside)
+            with self.assertRaises(ValueError):
+                _validate_output_path(src, root)
+            _validate_output_path(src, root / "migrated_repo")
+
+    def test_merge_conflict_detected_and_crlf_and_empty_replace(self):
+        src = "def shared():\n    return 1\n"
+        existing = "def shared():\n    return 2\n\ndef extra():\n    return 3\n"
+        merged, conflicts = merge_new_code_from_existing(src, existing)
+        self.assertEqual(conflicts, ["shared"])
+        self.assertIn("def extra():", merged)
+        self.assertIn("return 1", merged)
+
+        # Empty REPLACE block + CRLF preservation
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            target = repo / "win.py"
+            target.write_bytes(b"import openai\r\nopenai.api_key = 'k'\r\nx = openai.ChatCompletion.create()\r\n")
+            rule = MigrationRule(
+                rule_id="R3",
+                target_symbol="openai.ChatCompletion.create",
+                replacement_symbol="client.chat.completions.create",
+                change_type="signature_change",
+                old_pattern="openai.ChatCompletion.create()",
+                new_pattern="client.chat.completions.create()",
+                notes="Chat",
+            )
+            ctx = analyze_file(target, "win.py", [rule], [])
+            st = AgentState(repo_path="repo", target_sdk="openai>=1.0.0", rules=[rule], file_contexts={"win.py": ctx})
+            router = MagicMock()
+            router.complete.return_value = LLMResponse(
+                content=(
+                    "<<<<<<< SEARCH\nopenai.api_key = 'k'\n=======\n>>>>>>> REPLACE\n"
+                    "<<<<<<< SEARCH\nx = openai.ChatCompletion.create()\n=======\nx = client.chat.completions.create()\n>>>>>>> REPLACE"
+                ),
+                tokens_in=5,
+                tokens_out=5,
+                cost_usd=0.0,
+                model="flash",
+            )
+            method, patched = patch_file("win.py", repo, ctx, st, router)
+            self.assertEqual(method, "llm")
+            raw = target.read_bytes()
+            self.assertIn(b"\r\n", raw)
+            self.assertNotIn(b"openai.api_key", raw)
+            self.assertIn(b"client.chat.completions.create()", raw)
+
+    def test_llm_provider_routing_cache_isolation_and_non_retryable_errors(self):
+        with patch.dict(os.environ, {}, clear=True):
+            r_openai = LLMRouter(api_key="sk-proj-test123", use_cache=False)
+            self.assertEqual(r_openai.provider, "openai")
+            self.assertEqual(r_openai.base_url, OPENAI_BASE_URL)
+
+            r_or = LLMRouter(api_key="sk-or-v1-test123", use_cache=False)
+            self.assertEqual(r_or.provider, "openrouter")
+            self.assertEqual(r_or.base_url, OPENROUTER_BASE_URL)
+
+            r_gem = LLMRouter(api_key="AIzaTestKey", use_cache=False)
+            self.assertEqual(r_gem.provider, "gemini")
+            self.assertEqual(r_gem.base_url, GEMINI_OPENAI_BASE_URL)
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "llm_cache.json"
+            # Non-retryable 401 raises immediately after 1 call
+            bad_resp = MagicMock(status_code=401, text="Unauthorized")
+            with patch("codelift.llm.requests.post", return_value=bad_resp) as post_mock:
+                r = LLMRouter(api_key="sk-proj-test", use_cache=True, cache_path=cache_file)
+                with self.assertRaises(RuntimeError):
+                    r.complete("hi", model_tier="flash")
+                self.assertEqual(post_mock.call_count, 1)
+
+            # Truncated (finish_reason == "length") is NOT cached
+            trunc_resp = MagicMock(status_code=200)
+            trunc_resp.json.return_value = {
+                "choices": [{"message": {"content": "partial"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }
+            with patch("codelift.llm.requests.post", return_value=trunc_resp) as post_mock:
+                r = LLMRouter(api_key="sk-proj-test", use_cache=True, cache_path=cache_file)
+                r.complete("hi", model_tier="pro")
+                r.complete("hi", model_tier="pro")
+                self.assertEqual(post_mock.call_count, 2)
+
+    def test_aliased_imports_and_mixed_rules_and_failed_llm_patch(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            f = repo / "mod.py"
+            f.write_text(
+                "import openai as oa\n\n"
+                "def run():\n"
+                "    my_openai_helper()\n"
+                "    v = oa.version.VERSION\n"
+                "    return oa.ChatCompletion.create()\n",
+                encoding="utf-8",
+            )
+            r_det = MigrationRule(
+                rule_id="R7",
+                target_symbol="openai.version.VERSION",
+                replacement_symbol="openai.__version__",
+                change_type="rename",
+                old_pattern="openai.version.VERSION",
+                new_pattern="openai.__version__",
+                notes="ver",
+                is_deterministic=True,
+                verified_against_sdk=True,
+            )
+            r_sig = MigrationRule(
+                rule_id="R3",
+                target_symbol="openai.ChatCompletion.create",
+                replacement_symbol="client.chat.completions.create",
+                change_type="signature_change",
+                old_pattern="openai.ChatCompletion.create()",
+                new_pattern="client.chat.completions.create()",
+                notes="chat",
+                is_deterministic=False,
+                verified_against_sdk=True,
+            )
+            r_sub = MigrationRule(
+                rule_id="R1",
+                target_symbol="openai",
+                replacement_symbol="OpenAI",
+                change_type="rename",
+                old_pattern="openai",
+                new_pattern="OpenAI",
+                notes="sub",
+            )
+            ctx = analyze_file(f, "mod.py", [r_det, r_sig], [])
+            self.assertEqual(len(ctx.call_sites), 1)
+            self.assertEqual(set(ctx.call_sites[0].matched_rule_ids), {"R3", "R7"})
+
+            # Substring false positive check: my_openai_helper must NOT match target "openai"
+            f2 = repo / "clean.py"
+            f2.write_text("def g():\n    return my_openai_helper()\n", encoding="utf-8")
+            ctx2 = analyze_file(f2, "clean.py", [r_sub], [])
+            self.assertEqual(ctx2.call_sites, [])
+
+            # Failed LLM patch marks batch failed instead of patched
+            st = AgentState(
+                repo_path="repo",
+                target_sdk="openai>=1.0.0",
+                rules=[r_det, r_sig],
+                file_contexts={"mod.py": ctx},
+                batches=[FileBatch(batch_id=1, files=["mod.py"])],
+            )
+            bad_llm = MagicMock()
+            bad_llm.complete.return_value = LLMResponse(
+                content="<<<<<<< SEARCH\nnonexistent_line()\n=======\nother()\n>>>>>>> REPLACE",
+                tokens_in=5,
+                tokens_out=5,
+                cost_usd=0.0,
+                model="flash",
+            )
+            st = run_phase3(st, exec_fn=None, router=bad_llm, base_dir=base)
+            self.assertEqual(st.batches[0].status, "failed")
+            self.assertTrue(any("LLM patch failed" in r for r in st.batches[0].review_reasons))
+
+    def test_pyright_fail_closed_removeprefix_scoped_cache_and_report_table(self):
+        ok, diags = run_pyright_oracle(".", exec_fn=lambda cmd: (2, "not json"))
+        self.assertFalse(ok)
+        self.assertEqual(diags, {})
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            repo = base / "repo"
+            repo.mkdir()
+            (repo / ".dotfile.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / ".agent_cache").mkdir()
+            baseline_file = repo / ".agent_cache" / "baseline.json"
+            baseline_file.write_text(
+                json.dumps({"warnings": [{"filename": "./.dotfile.py", "lineno": 1, "message": "old"}]}),
+                encoding="utf-8",
+            )
+            sigs = parse_baseline_warnings(baseline_file, repo)
+            self.assertEqual(sigs[0].file_path, ".dotfile.py")
+
+            # capture_baseline removes stale baseline.json before running pytest
+            st = AgentState(repo_path="repo", target_sdk="openai>=1.0.0")
+            st = capture_baseline(st, lambda cmd: (0, ""), repo)
+            self.assertEqual(st.baseline_warnings, [])
+
+            # Scoped cache dir & clean Jinja markdown table
+            scoped = get_repo_cache_dir(base, repo)
+            self.assertEqual(scoped.parent, base / ".agent_cache")
+            st.batches = [FileBatch(batch_id=1, files=[".dotfile.py"], status="verified", confidence="HIGH CONFIDENCE")]
+            md = render_audit_report(st, elapsed_seconds=1.0, base_dir=base)
+            self.assertIn("| `.dotfile.py` |", md)
+            self.assertNotIn("\n\n| `.dotfile.py`", md)
+
+            # Workflow does not interpolate github.event.inputs directly inside run:
+            e2e_yml = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "migrate-e2e.yml"
+            txt = e2e_yml.read_text(encoding="utf-8")
+            self.assertIn("TARGET_REPO:", txt)
+            for run_block in txt.split("run: |")[1:]:
+                self.assertNotIn("${{ github.event.inputs.", run_block.split("- name:")[0])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Core Data Contracts for Hybrid API Migration Agent."""
 
+import hashlib
 from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -72,11 +73,26 @@ class AgentState(BaseModel):
     total_tokens_in: int = 0
     total_tokens_out: int = 0
     total_cost_usd: float = 0.0
+    pyright_ok: bool = True
+
+
+def resolve_cache_dir(base_dir: Path | str = ".") -> Path:
+    """Resolve the .agent_cache directory, avoiding nested .agent_cache paths."""
+    p = Path(base_dir)
+    if p.parent.name == ".agent_cache" or p.name == ".agent_cache":
+        return p
+    return p / ".agent_cache"
+
+
+def get_repo_cache_dir(base_dir: Path | str, repo_root: Path | str) -> Path:
+    """Return a repo-scoped cache directory under .agent_cache/<repo_hash>."""
+    repo_hash = hashlib.sha256(str(Path(repo_root).resolve()).encode()).hexdigest()[:12]
+    return Path(base_dir) / ".agent_cache" / repo_hash
 
 
 def save_checkpoint(state: AgentState, phase: int, base_dir: Path | str = ".") -> Path:
     """Save the agent state checkpoint to .agent_cache/state_phase{phase}.json."""
-    cache_dir = Path(base_dir) / ".agent_cache"
+    cache_dir = resolve_cache_dir(base_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_file = cache_dir / f"state_phase{phase}.json"
     with open(checkpoint_file, "w", encoding="utf-8") as f:
@@ -86,7 +102,7 @@ def save_checkpoint(state: AgentState, phase: int, base_dir: Path | str = ".") -
 
 def load_checkpoint(phase: int, base_dir: Path | str = ".") -> AgentState:
     """Load the agent state checkpoint from .agent_cache/state_phase{phase}.json."""
-    cache_dir = Path(base_dir) / ".agent_cache"
+    cache_dir = resolve_cache_dir(base_dir)
     checkpoint_file = cache_dir / f"state_phase{phase}.json"
     if not checkpoint_file.exists():
         raise FileNotFoundError(f"Checkpoint for phase {phase} does not exist at {checkpoint_file}")

@@ -27,10 +27,10 @@ jobs:
           pip install -e .
 
       - name: Compile-check all source modules
-        run: python -m py_compile src/*.py
+        run: python -m py_compile codelift/*.py
 
       - name: Verify CLI entrypoint
-        run: python -m src.main --help
+        run: python -m codelift.main --help
 
       - name: Run unit & integration tests
         run: python -m unittest discover -s tests -v
@@ -61,8 +61,8 @@ jobs:
         run: |
           python - <<'EOF'
           from pathlib import Path
-          from src.sandbox import DockerSandbox
-          from src.phase4_verify import parse_pytest_failures
+          from codelift.sandbox import DockerSandbox
+          from codelift.phase4_verify import parse_pytest_failures
 
           repo = Path("benchmark_repo").resolve()
           with DockerSandbox(repo) as sb:
@@ -102,9 +102,9 @@ jobs:
         run: |
           python - <<'EOF'
           from pathlib import Path
-          from src.state import AgentState, MigrationRule
-          from src.sandbox import DockerSandbox
-          from src.phase2_impact import run_phase2
+          from codelift.state import AgentState, MigrationRule
+          from codelift.sandbox import DockerSandbox
+          from codelift.phase2_impact import run_phase2
 
           repo = Path("benchmark_repo").resolve()
           state = AgentState(

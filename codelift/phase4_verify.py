@@ -8,9 +8,9 @@ import re
 import subprocess
 from typing import Any, Optional
 
-from src.llm import LLMRouter
-from src.phase3_patcher import apply_search_replace_patch, SEARCH_REPLACE_PATTERN
-from src.state import AgentState, FileBatch, LearnedFix, save_checkpoint
+from codelift.llm import LLMRouter
+from codelift.phase3_patcher import apply_search_replace_patch, SEARCH_REPLACE_PATTERN
+from codelift.state import AgentState, FileBatch, LearnedFix, save_checkpoint
 
 MAX_RETRIES = 3
 
@@ -48,13 +48,11 @@ Instructions:
 
 
 def normalize_traceback(tb: str) -> str:
-    """Normalize traceback to strip volatile timestamps, durations, and memory addresses."""
+    """Normalize traceback to strip volatile durations and memory addresses."""
     # Strip memory addresses e.g. 0x7f8b9c...
     clean = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", tb)
     # Strip timing values e.g. 0.05s
     clean = re.sub(r"\b\d+\.\d+s\b", "0.00s", clean)
-    # Strip line numbers from pytest summaries to avoid jitter
-    clean = re.sub(r":\d+:", ":LINE:", clean)
     return clean.strip()
 
 
@@ -217,6 +215,8 @@ def run_full_tests(
         coverage = parse_pytest_coverage(output)
 
     tb_output = structured_tb if structured_tb else output
+    if exit_code != 0 and not failures:
+        failures.add(f"__pytest_infra_failure_exit_{exit_code}__")
     return exit_code, tb_output, failures, coverage
 
 
@@ -308,6 +308,14 @@ def _resolve_rule_id(
     return "self_heal"
 
 
+def resolve_cache_dir(base_dir: Path | str = ".") -> Path:
+    """Resolve the .agent_cache directory, avoiding nested .agent_cache paths."""
+    base = Path(base_dir)
+    if base.parent.name == ".agent_cache" or base.name == ".agent_cache":
+        return base
+    return base / ".agent_cache"
+
+
 def _record_learned_fixes(
     state: AgentState,
     applied_fixes: list[tuple[str, str, str]],
@@ -333,7 +341,7 @@ def _record_learned_fixes(
             )
             existing.add(key)
 
-    cache_dir = Path(base_dir) / ".agent_cache"
+    cache_dir = resolve_cache_dir(base_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     learned_fixes_path = cache_dir / "learned_fixes.json"
     learned_fixes_path.write_text(
@@ -364,8 +372,8 @@ def run_phase4(
     )
     new_failures = failures - state.baseline_failed_tests
 
-    # If all tests pass (except baseline failures), mark batches verified
-    if not new_failures:
+    # If all tests pass (except baseline failures) and pytest exited cleanly (or only baseline failures failed), mark batches verified
+    if not new_failures and (exit_code == 0 or (bool(failures) and failures <= state.baseline_failed_tests)):
         for batch in state.batches:
             batch.status = "verified"
         _assign_confidence(state, coverage)
@@ -374,9 +382,11 @@ def run_phase4(
 
     # Step 2: Bounded Self-Healing Loop
     pending_verified_fixes: list[tuple[str, str, str]] = []
-    for retry_idx in range(MAX_RETRIES):
-        if not new_failures:
-            break
+    last_target_batch: Optional[FileBatch] = None
+    total_attempts = 0
+    max_total_attempts = MAX_RETRIES * max(1, len(state.batches))
+    while new_failures and total_attempts < max_total_attempts:
+        total_attempts += 1
 
         # Check loop breaker via normalized error hash
         err_hash = compute_error_hash(output)
@@ -416,7 +426,10 @@ def run_phase4(
 
         if not failing_file and state.batches:
             non_test = [f for b in state.batches for f in b.files if not _is_test_file(f)]
-            failing_file = non_test[0] if non_test else state.batches[0].files[0]
+            if non_test:
+                failing_file = non_test[0]
+            elif state.batches[0].files:
+                failing_file = state.batches[0].files[0]
 
         target_batch = None
         for b in state.batches:
@@ -425,18 +438,34 @@ def run_phase4(
                 break
         if not target_batch and state.batches:
             target_batch = state.batches[0]
+        if target_batch is None:
+            fallback_files = [failing_file] if failing_file else []
+            target_batch = FileBatch(batch_id=len(state.batches) + 1, files=fallback_files)
+            state.batches.append(target_batch)
 
-        # Loop Breaker Check: abort if error hash repeated
-        if err_hash in target_batch.error_hashes:
+        last_target_batch = target_batch
+
+        if target_batch.retries >= MAX_RETRIES:
             target_batch.status = "failed"
-            target_batch.review_reasons.append("Self-healing loop broken: identical error hash repeated")
+            reason = f"Self-healing exhausted max retries ({MAX_RETRIES})"
+            if reason not in target_batch.review_reasons:
+                target_batch.review_reasons.append(reason)
             break
 
-        target_batch.error_hashes.append(err_hash)
-        target_batch.retries += 1
-
         # Model Escalation: Attempt 1 Flash -> Attempt 2+ Pro
-        model_tier = "flash" if target_batch.retries == 1 else "pro"
+        model_tier = "flash" if target_batch.retries == 0 else "pro"
+        err_key = f"{model_tier}:{err_hash}"
+
+        # Loop Breaker Check: abort if same model tier hits identical error hash repeatedly
+        if err_key in target_batch.error_hashes:
+            target_batch.status = "failed"
+            reason = "Self-healing loop broken: identical error hash repeated"
+            if reason not in target_batch.review_reasons:
+                target_batch.review_reasons.append(reason)
+            break
+
+        target_batch.error_hashes.append(err_key)
+        target_batch.retries += 1
 
         # Pack caller and callee scopes dynamically from batch/repo files
         caller_path = failing_file or (target_batch.files[0] if target_batch.files else "app/services.py")
@@ -512,6 +541,7 @@ def run_phase4(
                     retry_applied_fixes.append((callee_path, s_b, r_b))
 
         # Run tests again to check regressions
+        prev_output = output
         prev_failures_count = len(new_failures)
         exit_code, output, failures, coverage = run_full_tests(
             exec_fn,
@@ -535,9 +565,13 @@ def run_phase4(
                 )
             except Exception:
                 pass
+            output = prev_output
         else:
             new_failures = current_new_failures
-            pending_verified_fixes.extend(retry_applied_fixes)
+            if len(current_new_failures) < prev_failures_count and retry_applied_fixes:
+                _record_learned_fixes(state, retry_applied_fixes, base_dir)
+            else:
+                pending_verified_fixes.extend(retry_applied_fixes)
             if modified_files:
                 try:
                     subprocess.run(
@@ -554,16 +588,23 @@ def run_phase4(
                     )
                 except Exception:
                     pass
-            if not new_failures:
-                _record_learned_fixes(state, pending_verified_fixes, base_dir)
+            if not new_failures and (exit_code == 0 or (bool(failures) and failures <= state.baseline_failed_tests)):
+                if pending_verified_fixes:
+                    _record_learned_fixes(state, pending_verified_fixes, base_dir)
                 for b in state.batches:
                     b.status = "verified"
                 break
 
     if new_failures:
         for b in state.batches:
-            if b.status != "verified":
+            has_failing_file = any(
+                f in output or any(f in nf for nf in new_failures)
+                for f in b.files
+            )
+            if b.status == "failed" or b is last_target_batch or has_failing_file:
                 b.status = "failed"
+            else:
+                b.status = "verified"
 
     _assign_confidence(state, coverage)
     save_checkpoint(state, 4, base_dir=base_dir)

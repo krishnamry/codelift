@@ -17,12 +17,15 @@ dependencies = [
 ]
 
 [project.scripts]
-codelift = "src.main:app"
-migrate = "src.migrate_cli:entrypoint"
+codelift = "codelift.main:app"
+migrate = "codelift.migrate_cli:entrypoint"
 
 [build-system]
 requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["src*"]
+include = ["codelift*"]
+
+[tool.setuptools.package-data]
+codelift = ["templates/*.j2", "changelogs/*.md"]

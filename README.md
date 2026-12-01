@@ -8,14 +8,14 @@
 
 - **4-Phase Checkpointed Pipeline (`.agent_cache/`):** Saves `state_phase0.json` through `state_phase4.json` so any run can resume safely with `--from-phase N`.
 - **Dual-Venv Docker Sandbox (`sandbox/Dockerfile`):** Runs baseline verification in `/opt/venv-old` (`openai==0.28.1`) and post-migration verification in `/opt/venv-new` (`openai>=1.0.0`, `pytest-cov`, `pyright`) with timeouts and automatic local fallback.
-- **Runtime Deprecation Warning Capture (`src/sandbox.py` + `src/phase2_impact.py`):** Executes pytest with `-W default::DeprecationWarning -W default::FutureWarning` into `.agent_cache/baseline.json`, filters out third-party `site-packages`, and merges warnings into existing `CallSite`s or extracts enclosing scopes for dynamic callers (e.g., `getattr(...)`).
-- **Tarjan SCC Topological Batching (`src/phase2_impact.py`):** Orders leaf dependencies before callers and groups circular imports into a single `FileBatch` via `networkx.condensation`.
-- **Hybrid Patching Engine (`src/phase3_patcher.py`):**
+- **Runtime Deprecation Warning Capture (`codelift/sandbox.py` + `codelift/phase2_impact.py`):** Executes pytest with `-W default::DeprecationWarning -W default::FutureWarning` into `.agent_cache/baseline.json`, filters out third-party `site-packages`, and merges warnings into existing `CallSite`s or extracts enclosing scopes for dynamic callers (e.g., `getattr(...)`).
+- **Tarjan SCC Topological Batching (`codelift/phase2_impact.py`):** Orders leaf dependencies before callers and groups circular imports into a single `FileBatch` via `networkx.condensation`.
+- **Hybrid Patching Engine (`codelift/phase3_patcher.py`):**
   - **Tier 1 (`libcst`):** Narrow, alias-scoped deterministic AST codemods (`DirectRenameTransformer`) at `$0` LLM cost for 1-to-1 renames.
   - **Tier 2 (LLM Search/Replace):** Scoped context packing combining AST call sites, Pyright diagnostics, runtime deprecation warnings, **cross-file fix memory** (`VERIFIED FIXES FROM EARLIER FILES IN THIS REPO:`), and **optional git history style mining** (`git log -n 3 -p -S` under `PRIOR IN-REPO MIGRATION EXAMPLES:`).
   - **Fast Gate:** `ast.parse()` + Pyright typecheck & surgical fast-repair before committing each batch.
-- **Bounded Self-Healing & Cross-File Fix Memory (`src/phase4_verify.py`):** Runs `pytest` + `pytest-cov` in `/opt/venv-new`, ignores pre-existing `baseline_failed_tests`, escalates Flash → Pro across up to `MAX_RETRIES=3` attempts with SHA-256 error-hash loop breaking, anti-regression `git checkout` rollback, test-file write protection, and persists verified fixes to `.agent_cache/learned_fixes.json`.
-- **Non-Clobber `migrate` CLI (`src/migrate_cli.py`):** Supports both directory and single-file migration (`migrate <src> to <dest>`), never mutating the source and redirecting existing destinations to `*_migrated` while preserving custom top-level additions.
+- **Bounded Self-Healing & Cross-File Fix Memory (`codelift/phase4_verify.py`):** Runs `pytest` + `pytest-cov` in `/opt/venv-new`, ignores pre-existing `baseline_failed_tests`, escalates Flash → Pro across up to `MAX_RETRIES=3` attempts with SHA-256 error-hash loop breaking, anti-regression `git checkout` rollback, test-file write protection, and persists verified fixes to `.agent_cache/learned_fixes.json`.
+- **Non-Clobber `migrate` CLI (`codelift/migrate_cli.py`):** Supports both directory and single-file migration (`migrate <src> to <dest>`), never mutating the source and redirecting existing destinations to `*_migrated` while preserving custom top-level additions.
 
 ---
 
@@ -23,12 +23,12 @@
 
 | Phase | Module | Responsibility |
 | :--- | :--- | :--- |
-| **Phase 0** | `src/sandbox.py` | Dual-venv container setup, `pre-migration-baseline` git tag, baseline failure isolation, and runtime `DeprecationWarning` / `FutureWarning` capture (`.agent_cache/baseline.json`) |
-| **Phase 1** | `src/phase1_rules.py` | Changelog ingestion into structured `MigrationRule` schemas + SDK grounding via `importlib` / `inspect.signature` in `/opt/venv-new` |
-| **Phase 2** | `src/phase2_impact.py` | Pyright JSON diagnostics, Python `ast` call-site & global extraction, runtime warning merging, and Tarjan SCC batch ordering |
-| **Phase 3** | `src/phase3_patcher.py` | LibCST Tier 1 codemods, Tier 2 LLM Search/Replace (with learned fixes + git history examples), and Pyright fast-gate repair |
-| **Phase 4** | `src/phase4_verify.py` | Full test suite + coverage verification, bounded Flash → Pro self-healing, test-file write guard, and `.agent_cache/learned_fixes.json` persistence |
-| **Report** | `src/report.py` | Jinja2 `audit_report.md` generation with confidence badges (`HIGH CONFIDENCE` / `NEEDS REVIEW`), scorecard, and unified git diff |
+| **Phase 0** | `codelift/sandbox.py` | Dual-venv container setup, `pre-migration-baseline` git tag, baseline failure isolation, and runtime `DeprecationWarning` / `FutureWarning` capture (`.agent_cache/baseline.json`) |
+| **Phase 1** | `codelift/phase1_rules.py` | Changelog ingestion into structured `MigrationRule` schemas + SDK grounding via `importlib` / `inspect.signature` in `/opt/venv-new` |
+| **Phase 2** | `codelift/phase2_impact.py` | Pyright JSON diagnostics, Python `ast` call-site & global extraction, runtime warning merging, and Tarjan SCC batch ordering |
+| **Phase 3** | `codelift/phase3_patcher.py` | LibCST Tier 1 codemods, Tier 2 LLM Search/Replace (with learned fixes + git history examples), and Pyright fast-gate repair |
+| **Phase 4** | `codelift/phase4_verify.py` | Full test suite + coverage verification, bounded Flash → Pro self-healing, test-file write guard, and `.agent_cache/learned_fixes.json` persistence |
+| **Report** | `codelift/report.py` | Jinja2 `audit_report.md` generation with confidence badges (`HIGH CONFIDENCE` / `NEEDS REVIEW`), scorecard, and unified git diff |
 
 ---
 
@@ -36,7 +36,7 @@
 
 ```text
 api-migration-agent/
-├── src/
+├── codelift/
 │   ├── main.py             # `codelift` CLI & Rich TUI orchestrator (Phases 0–4)
 │   ├── migrate_cli.py      # `migrate <src> to <dest>` folder & single-file CLI
 │   ├── state.py            # Pydantic v2 contracts & JSON checkpoint serialization
