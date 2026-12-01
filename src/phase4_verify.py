@@ -1,5 +1,6 @@
 """Phase 4: Post-Graph Verification & Bounded Self-Healing."""
 
+import ast
 import hashlib
 import json
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any, Optional
 
 from src.llm import LLMRouter
 from src.phase3_patcher import apply_search_replace_patch, SEARCH_REPLACE_PATTERN
-from src.state import AgentState, FileBatch, save_checkpoint
+from src.state import AgentState, FileBatch, LearnedFix, save_checkpoint
 
 MAX_RETRIES = 3
 
@@ -142,24 +143,39 @@ def parse_coverage_json(cov_path: Path) -> dict[str, int]:
     return coverage_map
 
 
+def _detect_cov_target(repo_root: Optional[Path]) -> str:
+    """Detect the coverage source directory for pytest-cov."""
+    if repo_root is not None:
+        if (repo_root / "app").is_dir():
+            return "app"
+        if (repo_root / "src").is_dir():
+            return "src"
+    return "."
+
+
 def run_full_tests(
     exec_fn: Any,
     repo_root: Optional[Path] = None,
     baseline_failed_tests: Optional[set[str]] = None,
+    test_targets: Optional[list[str]] = None,
 ) -> tuple[int, str, set[str], dict[str, int]]:
     """Execute pytest with pytest-json-report and JSON coverage in Docker container."""
     report_rel = ".pytest_report.json"
     cov_rel = ".cov.json"
+    cov_target = _detect_cov_target(repo_root)
     cmd = [
         "/opt/venv-new/bin/pytest",
         "--json-report",
         f"--json-report-file=/workspace/{report_rel}",
         "--json-report-omit=keywords,log",
-        "--cov=app",
+        f"--cov={cov_target}",
+        "--cov-fail-under=0",
         f"--cov-report=json:/workspace/{cov_rel}",
         "--tb=short",
         "-q",
     ]
+    if test_targets:
+        cmd.extend(test_targets)
     exit_code, output = exec_fn(cmd)
 
     failures: set[str] = set()
@@ -204,6 +220,15 @@ def run_full_tests(
     return exit_code, tb_output, failures, coverage
 
 
+def _is_test_file(rel_path: str) -> bool:
+    """Return True if rel_path points to a pytest test module or conftest."""
+    p = Path(rel_path)
+    if any(part in ("tests", "test") for part in p.parts):
+        return True
+    name = p.name
+    return name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+
+
 def _assign_confidence(state: AgentState, coverage: dict[str, int]) -> None:
     """Deterministically assign HIGH CONFIDENCE or NEEDS REVIEW to every batch."""
     rule_map = {r.rule_id: r for r in state.rules}
@@ -244,11 +269,85 @@ def _assign_confidence(state: AgentState, coverage: dict[str, int]) -> None:
             batch.confidence = "HIGH CONFIDENCE"
 
 
+def _resolve_rule_id(
+    state: AgentState,
+    source_file: str,
+    before_snippet: str,
+    after_snippet: str,
+) -> str:
+    """Resolve the best matching rule_id for a verified self-healing Search/Replace fix."""
+    ctx = state.file_contexts.get(source_file)
+    before_stripped = before_snippet.strip()
+    before_lines = {line.strip() for line in before_snippet.splitlines() if line.strip()}
+
+    if ctx:
+        for cs in ctx.call_sites:
+            if not cs.matched_rule_ids:
+                continue
+            if before_stripped and before_stripped in cs.source_snippet:
+                return cs.matched_rule_ids[0]
+
+        if before_lines:
+            for cs in ctx.call_sites:
+                if not cs.matched_rule_ids:
+                    continue
+                cs_lines = {line.strip() for line in cs.source_snippet.splitlines() if line.strip()}
+                if before_lines & cs_lines:
+                    return cs.matched_rule_ids[0]
+
+    for rule in state.rules:
+        candidates = (rule.target_symbol, rule.old_pattern, rule.replacement_symbol)
+        if any(cand and (cand in before_snippet or cand in after_snippet) for cand in candidates):
+            return rule.rule_id
+
+    if ctx:
+        for cs in ctx.call_sites:
+            if cs.matched_rule_ids:
+                return cs.matched_rule_ids[0]
+
+    return "self_heal"
+
+
+def _record_learned_fixes(
+    state: AgentState,
+    applied_fixes: list[tuple[str, str, str]],
+    base_dir: Path | str,
+) -> None:
+    """Record verified self-healing fixes into state.learned_fixes and persist to .agent_cache."""
+    existing = {
+        (f.rule_id, f.before_snippet, f.after_snippet, f.source_file)
+        for f in state.learned_fixes
+    }
+
+    for source_file, before_snippet, after_snippet in applied_fixes:
+        rule_id = _resolve_rule_id(state, source_file, before_snippet, after_snippet)
+        key = (rule_id, before_snippet, after_snippet, source_file)
+        if key not in existing:
+            state.learned_fixes.append(
+                LearnedFix(
+                    rule_id=rule_id,
+                    before_snippet=before_snippet,
+                    after_snippet=after_snippet,
+                    source_file=source_file,
+                )
+            )
+            existing.add(key)
+
+    cache_dir = Path(base_dir) / ".agent_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    learned_fixes_path = cache_dir / "learned_fixes.json"
+    learned_fixes_path.write_text(
+        json.dumps([f.model_dump() for f in state.learned_fixes], indent=2),
+        encoding="utf-8",
+    )
+
+
 def run_phase4(
     state: AgentState,
     exec_fn: Any,
     router: Optional[LLMRouter] = None,
     base_dir: Path | str = ".",
+    test_targets: Optional[list[str]] = None,
 ) -> AgentState:
     """Execute Phase 4: Post-Graph Verification & Bounded Self-Healing."""
     if router is None:
@@ -258,7 +357,10 @@ def run_phase4(
 
     # Step 1: Run full test suite post-migration
     exit_code, output, failures, coverage = run_full_tests(
-        exec_fn, repo_root=repo_root, baseline_failed_tests=state.baseline_failed_tests
+        exec_fn,
+        repo_root=repo_root,
+        baseline_failed_tests=state.baseline_failed_tests,
+        test_targets=test_targets,
     )
     new_failures = failures - state.baseline_failed_tests
 
@@ -271,6 +373,7 @@ def run_phase4(
         return state
 
     # Step 2: Bounded Self-Healing Loop
+    pending_verified_fixes: list[tuple[str, str, str]] = []
     for retry_idx in range(MAX_RETRIES):
         if not new_failures:
             break
@@ -279,16 +382,41 @@ def run_phase4(
         err_hash = compute_error_hash(output)
 
         # Target batch containing the failing files
+        known_files = {
+            f for f in (set(state.file_contexts.keys()) | {f for b in state.batches for f in b.files})
+            if not _is_test_file(f)
+        }
         failing_file = None
+        resolved_repo = repo_root.resolve()
         for line in output.splitlines():
-            if "/workspace/app/" in line:
-                match = re.search(r"/workspace/(app/[a-zA-Z0-9_\.]+\.py)", line)
+            if "/workspace/" in line:
+                match = re.search(r"/workspace/([a-zA-Z0-9_./-]+\.py)", line)
                 if match:
-                    failing_file = match.group(1)
-                    break
+                    candidate = match.group(1)
+                    if (not known_files or candidate in known_files) and not _is_test_file(candidate):
+                        failing_file = candidate
+                        break
+            if failing_file is None:
+                m_abs = re.search(r'File "([^"]+\.py)"', line)
+                if m_abs:
+                    try:
+                        candidate = Path(m_abs.group(1)).resolve().relative_to(resolved_repo).as_posix()
+                        if (not known_files or candidate in known_files) and not _is_test_file(candidate):
+                            failing_file = candidate
+                            break
+                    except Exception:
+                        pass
+            if failing_file is None:
+                for kf in sorted(known_files, key=len, reverse=True):
+                    if kf in line:
+                        failing_file = kf
+                        break
+            if failing_file is not None:
+                break
 
         if not failing_file and state.batches:
-            failing_file = state.batches[0].files[0]
+            non_test = [f for b in state.batches for f in b.files if not _is_test_file(f)]
+            failing_file = non_test[0] if non_test else state.batches[0].files[0]
 
         target_batch = None
         for b in state.batches:
@@ -310,18 +438,37 @@ def run_phase4(
         # Model Escalation: Attempt 1 Flash -> Attempt 2+ Pro
         model_tier = "flash" if target_batch.retries == 1 else "pro"
 
-        # Pack caller and callee scopes
-        caller_path = failing_file or "app/services.py"
-        callee_path = "app/client.py" if caller_path != "app/client.py" else "app/utils.py"
+        # Pack caller and callee scopes dynamically from batch/repo files
+        caller_path = failing_file or (target_batch.files[0] if target_batch.files else "app/services.py")
+        all_repo_files = [f for b in state.batches for f in b.files]
+        other_files = [f for f in all_repo_files if f != caller_path]
+        # Prefer failing test file from traceback as read-only context so test assertions are visible
+        failing_test_path = None
+        for line in output.splitlines():
+            m_test = re.search(r"((?:tests/)?[a-zA-Z0-9_./-]*test[a-zA-Z0-9_./-]*\.py)", line)
+            if m_test:
+                cand_test = m_test.group(1).lstrip("/")
+                if (repo_root / cand_test).exists() and _is_test_file(cand_test):
+                    failing_test_path = cand_test
+                    break
+        if failing_test_path and failing_test_path != caller_path:
+            callee_path = failing_test_path
+        elif "app/client.py" in other_files:
+            callee_path = "app/client.py"
+        elif other_files:
+            callee_path = other_files[0]
+        else:
+            callee_path = "app/utils.py" if caller_path != "app/utils.py" else caller_path
 
         caller_code = (repo_root / caller_path).read_text(encoding="utf-8") if (repo_root / caller_path).exists() else ""
         callee_code = (repo_root / callee_path).read_text(encoding="utf-8") if (repo_root / callee_path).exists() else ""
+        callee_label = f"{callee_path} (READ-ONLY TEST FILE - DO NOT PATCH)" if _is_test_file(callee_path) else callee_path
 
         heal_prompt = SELF_HEALING_USER_PROMPT.format(
             traceback=output,
             caller_path=caller_path,
             caller_code=caller_code,
-            callee_path=callee_path,
+            callee_path=callee_label,
             callee_code=callee_code,
         )
 
@@ -334,26 +481,43 @@ def run_phase4(
         )
         router.track(state, resp)
 
-        # Apply Search/Replace patches to targeted files (supports Tier A & Tier B)
+        # Apply Search/Replace patches only to known non-test application files (with AST syntax check)
+        allowed_patch_files = (
+            set(all_repo_files) | set(state.file_contexts.keys())
+        ) - {f for f in (set(all_repo_files) | set(state.file_contexts.keys())) if _is_test_file(f)}
         patches = SEARCH_REPLACE_PATTERN.findall(resp.content)
         modified_files = []
+        retry_applied_fixes: list[tuple[str, str, str]] = []
         for s_b, r_b in patches:
             s_ok, new_caller, _ = apply_search_replace_patch(caller_code, s_b, r_b)
-            if s_ok:
+            if s_ok and (not allowed_patch_files or caller_path in allowed_patch_files) and not _is_test_file(caller_path):
+                try:
+                    ast.parse(new_caller)
+                except SyntaxError:
+                    continue
                 caller_code = new_caller
                 (repo_root / caller_path).write_text(caller_code, encoding="utf-8")
                 modified_files.append(caller_path)
-            else:
+                retry_applied_fixes.append((caller_path, s_b, r_b))
+            elif not _is_test_file(callee_path) and (not allowed_patch_files or callee_path in allowed_patch_files):
                 s_ok2, new_callee, _ = apply_search_replace_patch(callee_code, s_b, r_b)
                 if s_ok2:
+                    try:
+                        ast.parse(new_callee)
+                    except SyntaxError:
+                        continue
                     callee_code = new_callee
                     (repo_root / callee_path).write_text(callee_code, encoding="utf-8")
                     modified_files.append(callee_path)
+                    retry_applied_fixes.append((callee_path, s_b, r_b))
 
         # Run tests again to check regressions
         prev_failures_count = len(new_failures)
         exit_code, output, failures, coverage = run_full_tests(
-            exec_fn, repo_root=repo_root, baseline_failed_tests=state.baseline_failed_tests
+            exec_fn,
+            repo_root=repo_root,
+            baseline_failed_tests=state.baseline_failed_tests,
+            test_targets=test_targets,
         )
         current_new_failures = failures - state.baseline_failed_tests
 
@@ -373,6 +537,7 @@ def run_phase4(
                 pass
         else:
             new_failures = current_new_failures
+            pending_verified_fixes.extend(retry_applied_fixes)
             if modified_files:
                 try:
                     subprocess.run(
@@ -390,6 +555,7 @@ def run_phase4(
                 except Exception:
                     pass
             if not new_failures:
+                _record_learned_fixes(state, pending_verified_fixes, base_dir)
                 for b in state.batches:
                     b.status = "verified"
                 break

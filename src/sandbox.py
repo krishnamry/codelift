@@ -10,7 +10,7 @@ from typing import Any, Optional
 import docker
 from docker.models.containers import Container
 
-from src.state import AgentState
+from src.state import AgentState, DeprecationSignal
 
 
 @dataclass
@@ -127,13 +127,78 @@ class DockerSandbox:
         self.stop()
 
 
+def parse_baseline_warnings(report_path: Path, repo_root: Path) -> list[DeprecationSignal]:
+    """Parse pytest-json-report warnings array, keeping only repo-local files relative to repo_root."""
+    if not report_path.exists():
+        return []
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    resolved_repo = repo_root.resolve()
+    signals: list[DeprecationSignal] = []
+    seen: set[tuple[str, int, str]] = set()
+
+    for w in data.get("warnings", []):
+        if not isinstance(w, dict):
+            continue
+        raw_filename = str(w.get("filename") or "").strip()
+        message = str(w.get("message") or "").strip()
+        try:
+            lineno = int(w.get("lineno") or 0)
+        except (TypeError, ValueError):
+            lineno = 0
+
+        if not raw_filename or not message or lineno <= 0:
+            continue
+
+        # Filter out third-party site-packages / dist-packages / stdlib / venv files
+        normalized_raw = raw_filename.replace("\\", "/")
+        if any(seg in normalized_raw for seg in ("site-packages", "dist-packages", "/opt/venv-", "/usr/lib/", "/usr/local/lib/")):
+            continue
+
+        rel_path: Optional[str] = None
+        if normalized_raw.startswith("/workspace/"):
+            rel_path = normalized_raw[len("/workspace/"):].lstrip("/")
+        elif normalized_raw == "/workspace":
+            continue
+        else:
+            p = Path(normalized_raw)
+            if p.is_absolute():
+                try:
+                    rel_path = p.resolve().relative_to(resolved_repo).as_posix()
+                except ValueError:
+                    continue
+            else:
+                candidate = normalized_raw.lstrip("./")
+                if not candidate.startswith(".."):
+                    rel_path = candidate
+
+        if not rel_path or rel_path.startswith((".venv/", "venv/", ".agent_cache/")):
+            continue
+
+        key = (rel_path, lineno, message)
+        if key not in seen:
+            seen.add(key)
+            signals.append(DeprecationSignal(file_path=rel_path, lineno=lineno, message=message))
+
+    return signals
+
+
 def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentState:
     """Run baseline pytest via pytest-json-report on /opt/venv-old and tag git pre-migration-baseline."""
-    report_rel = ".pytest_baseline.json"
+    report_rel = ".agent_cache/baseline.json"
+    cache_dir = repo_root / ".agent_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         "/opt/venv-old/bin/pytest",
+        "-W",
+        "default::DeprecationWarning",
+        "-W",
+        "default::FutureWarning",
         "--json-report",
-        f"--json-report-file=/workspace/{report_rel}",
+        f"--json-report-file={report_rel}",
         "--json-report-omit=keywords,log",
         "--tb=no",
         "-q",
@@ -153,11 +218,6 @@ def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentS
                     failed_nodeids.add(c["nodeid"])
         except Exception:
             pass
-        finally:
-            try:
-                report_path.unlink()
-            except Exception:
-                pass
 
     if not failed_nodeids and exit_code != 0:
         for line in output.splitlines():
@@ -166,14 +226,24 @@ def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentS
                 failed_nodeids.add(match.group(1))
 
     state.baseline_failed_tests = failed_nodeids
+    state.baseline_warnings = parse_baseline_warnings(report_path, repo_root)
 
-    # Ensure target repo is git-initialized, then create tag pre-migration-baseline
+    # Ensure target repo is git-initialized and has git identity, then tag pre-migration-baseline
     try:
         if not (repo_root / ".git").exists():
             subprocess.run(["git", "init"], cwd=str(repo_root), check=True, capture_output=True)
+
+        name_chk = subprocess.run(["git", "config", "user.name"], cwd=str(repo_root), capture_output=True, text=True)
+        if name_chk.returncode != 0 or not name_chk.stdout.strip():
             subprocess.run(["git", "config", "user.name", "Migration Agent"], cwd=str(repo_root), check=True, capture_output=True)
+        email_chk = subprocess.run(["git", "config", "user.email"], cwd=str(repo_root), capture_output=True, text=True)
+        if email_chk.returncode != 0 or not email_chk.stdout.strip():
             subprocess.run(["git", "config", "user.email", "agent@migration.ai"], cwd=str(repo_root), check=True, capture_output=True)
+
+        head_chk = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo_root), capture_output=True)
+        if head_chk.returncode != 0:
             subprocess.run(["git", "add", "."], cwd=str(repo_root), check=True, capture_output=True)
+            subprocess.run(["git", "reset", "--", ".agent_cache"], cwd=str(repo_root), capture_output=True)
             subprocess.run(["git", "commit", "-m", "chore: initial pre-migration baseline"], cwd=str(repo_root), check=True, capture_output=True)
 
         subprocess.run(

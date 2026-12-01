@@ -93,8 +93,10 @@ def render_audit_report(
     template_dir: Path | str = "templates",
 ) -> str:
     """Render audit_report.md using Jinja2 with deterministic scoring and diff."""
-    repo_root = Path(base_dir) / state.repo_path
+    repo_root = (Path(base_dir) / state.repo_path).resolve()
     template_path = Path(base_dir) / template_dir / "audit_report.md.j2"
+    if not template_path.exists():
+        template_path = Path(__file__).resolve().parent.parent / template_dir / "audit_report.md.j2"
 
     scorecard = compute_scorecard(state, elapsed_seconds)
 

@@ -9,6 +9,7 @@ import networkx as nx
 from src.state import (
     AgentState,
     CallSite,
+    DeprecationSignal,
     FileBatch,
     FileContext,
     MigrationRule,
@@ -18,15 +19,29 @@ from src.state import (
 
 def ensure_pyright_config(repo_path: Path | str) -> Path:
     """Ensure a minimal pyrightconfig.json pointing to /opt/venv-new with basic mode."""
-    cfg_path = Path(repo_path) / "pyrightconfig.json"
+    repo = Path(repo_path)
+    cfg_path = repo / "pyrightconfig.json"
     if not cfg_path.exists():
-        config = {
+        config: dict[str, Any] = {
             "pythonPath": "/opt/venv-new/bin/python",
             "typeCheckingMode": "basic",
             "exclude": ["**/__pycache__", ".pytest_cache", ".venv"],
         }
+        if (repo / "src").is_dir():
+            config["extraPaths"] = ["src"]
         cfg_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     return cfg_path
+
+
+def _normalize_repo_rel_path(file_path: str, repo_path: Path) -> str:
+    """Normalize a Pyright diagnostic path from /workspace or local host path to repo-relative POSIX path."""
+    normalized = file_path.replace("\\", "/")
+    if normalized.startswith("/workspace/"):
+        return normalized[len("/workspace/"):].lstrip("/")
+    try:
+        return Path(file_path).resolve().relative_to(repo_path.resolve()).as_posix()
+    except Exception:
+        return normalized.lstrip("/")
 
 
 def run_pyright_oracle(
@@ -37,7 +52,8 @@ def run_pyright_oracle(
     if exec_fn is None:
         return {}
 
-    ensure_pyright_config(repo_path)
+    repo = Path(repo_path)
+    ensure_pyright_config(repo)
     cmd = [
         "/opt/venv-new/bin/pyright",
         "--pythonpath",
@@ -52,12 +68,11 @@ def run_pyright_oracle(
         # Pyright may print some banners; locate JSON object start
         json_start = output.find("{")
         if json_start != -1:
-            data = json.loads(output[json_start:])
+            data, _ = json.JSONDecoder().raw_decode(output, json_start)
             general = data.get("generalDiagnostics", [])
             for diag in general:
                 file_path = diag.get("file", "")
-                # Normalize file path relative to repo or workspace
-                rel_path = file_path.replace("/workspace/", "").lstrip("/")
+                rel_path = _normalize_repo_rel_path(file_path, repo)
                 diagnostics_by_file.setdefault(rel_path, []).append(diag)
     except Exception:
         pass
@@ -133,7 +148,9 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
         """Check if symbol_name matches any MigrationRule target_symbol."""
         matched_rule_ids = []
         for r in self.rules:
-            target = r.target_symbol
+            target = r.target_symbol.split("(")[0].strip()
+            if not target:
+                continue
             # Match directly or via alias
             if symbol_name == target or symbol_name.endswith(f".{target}"):
                 matched_rule_ids.append(r.rule_id)
@@ -243,6 +260,36 @@ def analyze_file(
     )
 
 
+def discover_python_files(repo_root: Path) -> list[str]:
+    """Discover application Python files, preferring app/, then src/, then non-test root files."""
+    app_dir = repo_root / "app"
+    if app_dir.is_dir():
+        return sorted([p.relative_to(repo_root).as_posix() for p in app_dir.glob("**/*.py")])
+
+    src_dir = repo_root / "src"
+    if src_dir.is_dir():
+        return sorted([
+            p.relative_to(repo_root).as_posix()
+            for p in src_dir.glob("**/*.py")
+            if "__pycache__" not in p.parts
+        ])
+
+    ignored_dirs = {
+        ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".agent_cache",
+        "node_modules", "tests", "test", "docs", "scripts", "build", "dist",
+    }
+    py_files: list[str] = []
+    for p in repo_root.glob("**/*.py"):
+        rel = p.relative_to(repo_root)
+        if any(part in ignored_dirs for part in rel.parts):
+            continue
+        name = p.name
+        if name.startswith("test_") or name.endswith("_test.py") or name in ("conftest.py", "setup.py", "noxfile.py"):
+            continue
+        py_files.append(rel.as_posix())
+    return sorted(py_files)
+
+
 def build_dependency_graph(repo_root: Path, file_paths: list[str]) -> nx.DiGraph:
     """Build directed graph where A -> B means module A imports module B."""
     G = nx.DiGraph()
@@ -253,11 +300,20 @@ def build_dependency_graph(repo_root: Path, file_paths: list[str]) -> nx.DiGraph
     module_to_file: dict[str, str] = {}
     for fp in file_paths:
         p = Path(fp)
-        # e.g. app/services.py -> app.services
         dotted = ".".join(p.with_suffix("").parts)
         module_to_file[dotted] = fp
-        if dotted.startswith("app."):
-            module_to_file[dotted.replace("app.", "")] = fp
+        if dotted.endswith(".__init__"):
+            pkg = dotted[: -len(".__init__")]
+            if pkg:
+                module_to_file[pkg] = fp
+        for prefix in ("app.", "src."):
+            if dotted.startswith(prefix):
+                stripped = dotted[len(prefix):]
+                module_to_file[stripped] = fp
+                if stripped.endswith(".__init__"):
+                    pkg = stripped[: -len(".__init__")]
+                    if pkg:
+                        module_to_file[pkg] = fp
 
     for fp in file_paths:
         full_path = repo_root / fp
@@ -265,15 +321,26 @@ def build_dependency_graph(repo_root: Path, file_paths: list[str]) -> nx.DiGraph
             continue
         try:
             tree = ast.parse(full_path.read_text(encoding="utf-8"))
+            pkg_parts = list(Path(fp).parent.parts)
             for node in ast.walk(tree):
-                imported_mod = None
+                candidates: list[str] = []
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        imported_mod = alias.name
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    imported_mod = node.module
+                        candidates.append(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level and node.level > 0:
+                        base_parts = pkg_parts[: max(0, len(pkg_parts) - (node.level - 1))]
+                        if node.module:
+                            candidates.append(".".join(base_parts + [node.module]))
+                        else:
+                            for alias in node.names:
+                                candidates.append(".".join(base_parts + [alias.name]))
+                    elif node.module:
+                        candidates.append(node.module)
+                        for alias in node.names:
+                            candidates.append(f"{node.module}.{alias.name}")
 
-                if imported_mod:
+                for imported_mod in candidates:
                     target_file = module_to_file.get(imported_mod)
                     if target_file and target_file != fp:
                         G.add_edge(fp, target_file)
@@ -311,18 +378,119 @@ def compute_cycle_safe_batches(repo_root: Path, file_paths: list[str]) -> list[F
     return batches
 
 
+def _extract_enclosing_scope(content: str, lineno: int) -> tuple[str, int, int, str]:
+    """Extract the innermost enclosing function/class scope (or module line) for lineno."""
+    lines = content.splitlines()
+    try:
+        tree = ast.parse(content)
+    except SyntaxError:
+        idx = max(0, min(len(lines) - 1, lineno - 1))
+        snippet = lines[idx] if lines else ""
+        return "<module>", lineno, lineno, snippet
+
+    best_node: Optional[ast.AST] = None
+    best_span: Optional[tuple[int, int]] = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            start = node.lineno
+            end = getattr(node, "end_lineno", node.lineno)
+            if start <= lineno <= end:
+                span = end - start
+                if best_span is None or span < (best_span[1] - best_span[0]):
+                    best_node = node
+                    best_span = (start, end)
+
+    if best_node is not None and best_span is not None:
+        scope_name = getattr(best_node, "name", "<module>")
+        start_line, end_line = best_span
+    else:
+        scope_name = "<module>"
+        start_line = lineno
+        end_line = lineno
+
+    start_idx = max(0, start_line - 1)
+    end_idx = min(len(lines), end_line)
+    snippet = "\n".join(lines[start_idx:end_idx])
+    return scope_name, start_line, end_line, snippet
+
+
+def merge_baseline_warnings(
+    file_contexts: dict[str, FileContext],
+    baseline_warnings: list[DeprecationSignal],
+    repo_root: Path,
+) -> None:
+    """Merge runtime DeprecationWarning/FutureWarning signals into FileContext CallSites."""
+    if not baseline_warnings:
+        return
+
+    file_content_cache: dict[str, str] = {}
+    for warning in baseline_warnings:
+        ctx = file_contexts.get(warning.file_path)
+        if ctx is None:
+            continue
+
+        # Prefer tightest enclosing CallSite matching (file_path, lineno)
+        matching_sites = [
+            cs for cs in ctx.call_sites if cs.start_line <= warning.lineno <= cs.end_line
+        ]
+        if matching_sites:
+            target_cs = min(matching_sites, key=lambda c: c.end_line - c.start_line)
+            if warning.message not in target_cs.deprecation_warnings:
+                target_cs.deprecation_warnings.append(warning.message)
+            continue
+
+        # Not caught by AST/pyright: extract enclosing scope and create a new CallSite
+        if warning.file_path not in file_content_cache:
+            full_path = repo_root / warning.file_path
+            if not full_path.exists():
+                continue
+            file_content_cache[warning.file_path] = full_path.read_text(encoding="utf-8")
+
+        content = file_content_cache[warning.file_path]
+        scope_name, start_line, end_line, snippet = _extract_enclosing_scope(
+            content, warning.lineno
+        )
+
+        # If a new runtime-warning CallSite for this scope was just created, reuse it
+        existing_scope_site = next(
+            (
+                cs
+                for cs in ctx.call_sites
+                if cs.enclosing_scope == scope_name
+                and cs.start_line == start_line
+                and cs.end_line == end_line
+            ),
+            None,
+        )
+        if existing_scope_site is not None:
+            if warning.message not in existing_scope_site.deprecation_warnings:
+                existing_scope_site.deprecation_warnings.append(warning.message)
+        else:
+            ctx.call_sites.append(
+                CallSite(
+                    file_path=warning.file_path,
+                    symbol="<runtime_warning>",
+                    enclosing_scope=scope_name,
+                    start_line=start_line,
+                    end_line=end_line,
+                    source_snippet=snippet,
+                    matched_rule_ids=[],
+                    pyright_errors=[],
+                    deprecation_warnings=[warning.message],
+                )
+            )
+
+
 def run_phase2(
     state: AgentState,
     exec_fn: Optional[Any] = None,
     base_dir: Path | str = ".",
 ) -> AgentState:
     """Execute Phase 2: Static Oracle (Pyright), AST Extraction, and SCC Ordering."""
-    repo_root = Path(base_dir) / state.repo_path
+    repo_root = (Path(base_dir) / state.repo_path).resolve()
     diagnostics_by_file = run_pyright_oracle(repo_root, exec_fn=exec_fn)
 
-    # Find all python files under app/
-    app_dir = repo_root / "app"
-    py_files = sorted([p.relative_to(repo_root).as_posix() for p in app_dir.glob("**/*.py")])
+    py_files = discover_python_files(repo_root)
 
     file_contexts: dict[str, FileContext] = {}
     for rel_path in py_files:
@@ -330,6 +498,8 @@ def run_phase2(
         diags = diagnostics_by_file.get(rel_path, [])
         ctx = analyze_file(full_path, rel_path, state.rules, diags)
         file_contexts[rel_path] = ctx
+
+    merge_baseline_warnings(file_contexts, state.baseline_warnings, repo_root)
 
     state.file_contexts = file_contexts
     state.batches = compute_cycle_safe_batches(repo_root, py_files)

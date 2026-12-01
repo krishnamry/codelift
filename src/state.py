@@ -17,6 +17,19 @@ class MigrationRule(BaseModel):
     verified_against_sdk: bool = False
 
 
+class DeprecationSignal(BaseModel):
+    file_path: str
+    lineno: int
+    message: str
+
+
+class LearnedFix(BaseModel):
+    rule_id: str
+    before_snippet: str
+    after_snippet: str
+    source_file: str
+
+
 class CallSite(BaseModel):
     file_path: str
     symbol: str
@@ -26,6 +39,7 @@ class CallSite(BaseModel):
     source_snippet: str
     matched_rule_ids: list[str]
     pyright_errors: list[str] = Field(default_factory=list)
+    deprecation_warnings: list[str] = Field(default_factory=list)
 
 
 class FileContext(BaseModel):
@@ -51,6 +65,8 @@ class AgentState(BaseModel):
     target_sdk: str
     rules: list[MigrationRule] = Field(default_factory=list)
     baseline_failed_tests: set[str] = Field(default_factory=set)
+    baseline_warnings: list[DeprecationSignal] = Field(default_factory=list)
+    learned_fixes: list[LearnedFix] = Field(default_factory=list)
     file_contexts: dict[str, FileContext] = Field(default_factory=dict)
     batches: list[FileBatch] = Field(default_factory=list)
     total_tokens_in: int = 0

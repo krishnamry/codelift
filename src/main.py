@@ -11,6 +11,7 @@ Coordinates 4-Phase Deterministic + Agentic migration workflow:
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -587,7 +588,7 @@ def render_audit_ui(
 
     console.print(score_table)
 
-    repo_root = base_dir / state.repo_path
+    repo_root = (base_dir / state.repo_path).resolve()
     report_path = repo_root / "audit_report.md"
     cache_report_path = base_dir / ".agent_cache" / "audit_report.md"
 
@@ -641,6 +642,21 @@ def main(
         "--repo-path",
         help="Path to repository target to migrate.",
     ),
+    output_path: Optional[Path] = typer.Option(
+        None,
+        "--output-path",
+        help="Destination path for migrated repo (copies --repo-path so source stays untouched).",
+    ),
+    in_place: bool = typer.Option(
+        False,
+        "--in-place",
+        help="Mutate --repo-path directly instead of creating a migrated_<name> copy.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Overwrite destination output path if it already exists.",
+    ),
     changelog: Path = typer.Option(
         Path("changelogs/openai_v1_migration.md"),
         "--changelog",
@@ -667,13 +683,42 @@ def main(
 ) -> None:
     """Execute the Hybrid Deterministic + Agentic API Migration Agent."""
     start_time = time.time()
-    base_dir = Path.cwd().resolve()
-    resolved_repo_root = (base_dir / repo_path).resolve()
-    resolved_changelog = (base_dir / changelog).resolve()
+    cwd_dir = Path.cwd().resolve()
+    cache_base_dir = _AGENT_ROOT
+    source_repo_root = (cwd_dir / repo_path).resolve()
+    resolved_changelog = (cwd_dir / changelog).resolve()
+    if not resolved_changelog.exists():
+        agent_changelog = (_AGENT_ROOT / changelog).resolve()
+        if agent_changelog.exists():
+            resolved_changelog = agent_changelog
 
     if from_phase is not None and from_phase not in (0, 1, 2, 3, 4):
         console.print("[bold red]Error:[/bold red] `--from-phase` must be an integer between 0 and 4.")
         raise typer.Exit(code=1)
+
+    effective_repo_path = repo_path
+    resolved_repo_root = source_repo_root
+    is_default_benchmark = repo_path == Path("benchmark_repo")
+
+    if output_path is None and not in_place and not is_default_benchmark:
+        output_path = repo_path.parent / f"migrated_{source_repo_root.name}"
+
+    if output_path is not None:
+        resolved_output_root = (cwd_dir / output_path).resolve()
+        if resolved_output_root == source_repo_root:
+            console.print("[bold red]Error:[/bold red] `--output-path` must be different from `--repo-path`.")
+            raise typer.Exit(code=1)
+        if from_phase is None or from_phase == 0:
+            if resolved_output_root.exists():
+                if not overwrite:
+                    console.print(
+                        f"[bold red]Error:[/bold red] Output path already exists: {resolved_output_root}. Pass `--overwrite` to replace it."
+                    )
+                    raise typer.Exit(code=1)
+                shutil.rmtree(resolved_output_root)
+            shutil.copytree(source_repo_root, resolved_output_root)
+        effective_repo_path = output_path
+        resolved_repo_root = resolved_output_root
 
     # Dirty-Tree Guard before running migration or git checkout rollbacks
     if from_phase is None or from_phase == 0:
@@ -707,8 +752,8 @@ def main(
     # Render Header Banner
     render_header(
         console=console,
-        repo_path=repo_path,
-        changelog=changelog,
+        repo_path=effective_repo_path,
+        changelog=resolved_changelog,
         target_sdk=target_sdk,
         from_phase=from_phase,
         docker_status=docker_status,
@@ -717,12 +762,12 @@ def main(
     # LLM Router initialization with deterministic disk cache
     router = LLMRouter(
         use_cache=not no_cache,
-        cache_path=base_dir / ".agent_cache" / "llm_cache.json",
+        cache_path=cache_base_dir / ".agent_cache" / "llm_cache.json",
     )
     if not router.api_key:
         console.print(
             Panel(
-                "[yellow]⚠️ Notice: Neither OPENROUTER_API_KEY nor OPENAI_API_KEY is configured in the environment.\n"
+                "[yellow]⚠️ Notice: Neither GEMINI_API_KEY, OPENROUTER_API_KEY, nor OPENAI_API_KEY is configured in the environment or .env.\n"
                 "Deterministic LibCST codemods will work at ₹0, but LLM agentic steps will require an API key.[/yellow]",
                 title="[bold yellow]LLM Key Notice[/bold yellow]",
                 border_style="yellow",
@@ -732,11 +777,12 @@ def main(
     # Load or initialize AgentState
     state: AgentState
     start_phase = from_phase if from_phase is not None else 0
+    state_repo_str = str(resolved_repo_root)
 
     if from_phase is not None and from_phase > 0:
         prev_phase = from_phase - 1
         try:
-            state = load_checkpoint(prev_phase, base_dir=base_dir)
+            state = load_checkpoint(prev_phase, base_dir=cache_base_dir)
             console.print(
                 f"[bold green]✔ Successfully loaded checkpoint for Phase {from_phase}:[/bold green] "
                 f"[cyan].agent_cache/state_phase{prev_phase}.json[/cyan]\n"
@@ -748,7 +794,7 @@ def main(
                     "Initializing fresh state and executing Phase 0 baseline capture...[/yellow]\n"
                 )
                 start_phase = 0
-                state = AgentState(repo_path=str(repo_path), target_sdk=target_sdk)
+                state = AgentState(repo_path=state_repo_str, target_sdk=target_sdk)
             else:
                 console.print(
                     Panel(
@@ -762,7 +808,7 @@ def main(
                     sandbox.stop()
                 raise typer.Exit(code=1)
     else:
-        state = AgentState(repo_path=str(repo_path), target_sdk=target_sdk)
+        state = AgentState(repo_path=state_repo_str, target_sdk=target_sdk)
 
     try:
         # Phase 0: Baseline Capture
@@ -772,7 +818,7 @@ def main(
                 state=state,
                 sandbox=sandbox,
                 repo_root=resolved_repo_root,
-                base_dir=base_dir,
+                base_dir=cache_base_dir,
             )
 
         # Phase 1: Changelog Ingestion & Grounding
@@ -783,7 +829,7 @@ def main(
                 changelog_path=resolved_changelog,
                 sandbox=sandbox,
                 router=router,
-                base_dir=base_dir,
+                base_dir=cache_base_dir,
             )
 
         # Phase 2: Impact Analysis & Batching
@@ -792,7 +838,7 @@ def main(
                 console=console,
                 state=state,
                 sandbox=sandbox,
-                base_dir=base_dir,
+                base_dir=cache_base_dir,
             )
 
         # Phase 3: Hybrid Patching Engine
@@ -802,7 +848,7 @@ def main(
                 state=state,
                 sandbox=sandbox,
                 router=router,
-                base_dir=base_dir,
+                base_dir=cache_base_dir,
             )
 
         # Phase 4: Post-Graph Verification & Self-Healing
@@ -812,7 +858,7 @@ def main(
                 state=state,
                 sandbox=sandbox,
                 router=router,
-                base_dir=base_dir,
+                base_dir=cache_base_dir,
             )
 
         # Render Final Audit Report & Scorecard
@@ -821,7 +867,7 @@ def main(
             console=console,
             state=state,
             elapsed_seconds=elapsed,
-            base_dir=base_dir,
+            base_dir=cache_base_dir,
         )
 
     finally:

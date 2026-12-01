@@ -10,7 +10,14 @@ from typing import Any, Optional
 import libcst as cst
 
 from src.llm import LLMRouter
-from src.state import AgentState, FileBatch, FileContext, MigrationRule, save_checkpoint
+from src.state import (
+    AgentState,
+    FileBatch,
+    FileContext,
+    LearnedFix,
+    MigrationRule,
+    save_checkpoint,
+)
 
 # Strict Search/Replace block regex
 SEARCH_REPLACE_PATTERN = re.compile(
@@ -28,6 +35,24 @@ exact lines from source
 replacement lines
 >>>>>>> REPLACE
 """
+
+OPENAI_SDK_INSTRUCTIONS = """1. For OpenAI v0 -> v1:
+   - Module-level `openai.api_key = ...` or `openai.api_base = ...` should instantiate a module-level client:
+     `from openai import OpenAI` and `client = OpenAI(api_key=..., base_url=...)`
+   - `openai.ChatCompletion.create(...)` should become `client.chat.completions.create(...)`
+   - `openai.Embedding.create(...)` should become `client.embeddings.create(...)` (instantiating `client = OpenAI()` if not already present)
+   - Response envelope access `response["choices"][0]["message"]["content"]` should become `response.choices[0].message.content` (and `response["data"][0]["embedding"]` -> `response.data[0].embedding`)
+   - Exceptions `openai.error.OpenAIError` should become `openai.OpenAIError` (or `openai.APIError`)
+   - Utility attribute `openai.version.VERSION` should become `openai.__version__`
+   - If a call site has `Deprecation warnings` (even with `Symbol: <runtime_warning>` and no static rule, such as `getattr(openai, ...)`), migrate that deprecated usage to the new `client` / v1 API and ensure no undefined `openai` references remain.
+2. Keep edits surgical and produce only <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.
+3. SEARCH blocks must match the exact lines from the source code including indentation."""
+
+GENERIC_SDK_INSTRUCTIONS = """1. Follow the extracted migration rules, deprecation warnings, verified repo fixes, and prior in-repo migration examples above to migrate to `{target_sdk}`.
+2. If a call site lists `Deprecation warnings` (even with no static rule, such as dynamic `getattr` wrappers), migrate that deprecated usage to the target SDK API.
+3. Preserve all unrelated business logic, comments, and custom helpers untouched.
+4. Keep edits surgical and produce only <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.
+5. SEARCH blocks must match the exact lines from the source code including indentation."""
 
 TIER2_USER_PROMPT = """Target SDK: {target_sdk}
 File being migrated: {file_path}
@@ -47,16 +72,7 @@ Full Current Source Code:
 ```
 
 Instructions:
-1. For OpenAI v0 -> v1:
-   - Module-level `openai.api_key = ...` or `openai.api_base = ...` should instantiate a module-level client:
-     `from openai import OpenAI` and `client = OpenAI(api_key=..., base_url=...)`
-   - `openai.ChatCompletion.create(...)` should become `client.chat.completions.create(...)`
-   - `openai.Embedding.create(...)` should become `client.embeddings.create(...)` (instantiating `client = OpenAI()` if not already present)
-   - Response envelope access `response["choices"][0]["message"]["content"]` should become `response.choices[0].message.content` (and `response["data"][0]["embedding"]` -> `response.data[0].embedding`)
-   - Exceptions `openai.error.OpenAIError` should become `openai.OpenAIError` (or `openai.APIError`)
-   - Utility attribute `openai.version.VERSION` should become `openai.__version__`
-2. Keep edits surgical and produce only <<<<<<< SEARCH / ======= / >>>>>>> REPLACE blocks.
-3. SEARCH blocks must match the exact lines from the source code including indentation.
+{sdk_instructions}
 """
 
 
@@ -179,7 +195,92 @@ def format_call_sites_summary(ctx: FileContext, rules: list[MigrationRule]) -> s
                 )
         if cs.pyright_errors:
             summary_lines.append(f"  Pyright diagnostics: {'; '.join(cs.pyright_errors)}")
+        if cs.deprecation_warnings:
+            summary_lines.append(f"  Deprecation warnings: {'; '.join(cs.deprecation_warnings)}")
     return "\n".join(summary_lines) or "No localized call sites recorded."
+
+
+def _load_learned_fixes(
+    state: AgentState,
+    base_dir: Path | str | None = None,
+) -> list[LearnedFix]:
+    """Load and deduplicate learned fixes from state and .agent_cache/learned_fixes.json."""
+    combined: list[LearnedFix] = []
+    seen: set[tuple[str, str, str, str]] = set()
+
+    def _add(fix: LearnedFix) -> None:
+        key = (fix.rule_id, fix.before_snippet, fix.after_snippet, fix.source_file)
+        if key not in seen:
+            seen.add(key)
+            combined.append(fix)
+
+    for fix in state.learned_fixes:
+        _add(fix)
+
+    if base_dir is not None:
+        cache_path = Path(base_dir) / ".agent_cache" / "learned_fixes.json"
+        if cache_path.exists():
+            try:
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    for item in raw:
+                        _add(LearnedFix.model_validate(item))
+            except Exception:
+                pass
+
+    return combined
+
+
+def _select_relevant_learned_fixes(
+    file_path: str,
+    ctx: FileContext,
+    state: AgentState,
+    base_dir: Path | str | None = None,
+    limit: int = 2,
+) -> list[LearnedFix]:
+    """Return up to `limit` learned fixes matching rules triggered in `ctx`, prioritizing other files."""
+    triggered_rule_ids = {rid for cs in ctx.call_sites for rid in cs.matched_rule_ids}
+    if not triggered_rule_ids:
+        return []
+
+    all_fixes = _load_learned_fixes(state, base_dir=base_dir)
+    matching = [fix for fix in all_fixes if fix.rule_id in triggered_rule_ids]
+    if not matching:
+        return []
+
+    prioritized = sorted(matching, key=lambda fix: 0 if fix.source_file != file_path else 1)
+    return prioritized[:limit]
+
+
+def _format_learned_fixes_section(fixes: list[LearnedFix]) -> str:
+    """Format verified learned fixes for prompt injection."""
+    if not fixes:
+        return ""
+    lines = ["VERIFIED FIXES FROM EARLIER FILES IN THIS REPO:"]
+    for fix in fixes:
+        lines.append(f"- Rule [{fix.rule_id}] (from `{fix.source_file}`):")
+        lines.append(f"  Before:\n```python\n{fix.before_snippet}\n```")
+        lines.append(f"  After:\n```python\n{fix.after_snippet}\n```")
+    return "\n".join(lines)
+
+
+def get_git_style_examples(repo_path: str, target_symbol: str, max_chars: int = 1500) -> str:
+    """Mine up to 3 recent git commits touching target_symbol in Python files."""
+    if not repo_path or not target_symbol:
+        return ""
+    try:
+        proc = subprocess.run(
+            ["git", "log", "-n", "3", "-p", "-S", target_symbol, "--", "*.py"],
+            cwd=repo_path,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
+            return proc.stdout[:max_chars]
+    except Exception:
+        pass
+    return ""
 
 
 def patch_file(
@@ -188,6 +289,8 @@ def patch_file(
     ctx: FileContext,
     state: AgentState,
     router: LLMRouter,
+    base_dir: Path | str | None = None,
+    git_repo_root: Path | None = None,
 ) -> tuple[str, str]:
     """Patch single file using Tier 1 (LibCST) with fallthrough to Tier 2 (LLM)."""
     full_path = repo_root / file_path
@@ -240,6 +343,15 @@ def patch_file(
     current_code = new_code if transformed else original_code
     call_sites_summary = format_call_sites_summary(ctx, state.rules)
 
+    is_openai = "openai" in state.target_sdk.lower() or any(
+        "openai" in item.lower() for item in ctx.imports
+    ) or any("openai" in r.target_symbol.lower() for r in state.rules)
+    sdk_instructions = (
+        OPENAI_SDK_INSTRUCTIONS
+        if is_openai
+        else GENERIC_SDK_INSTRUCTIONS.format(target_sdk=state.target_sdk)
+    )
+
     prompt = TIER2_USER_PROMPT.format(
         target_sdk=state.target_sdk,
         file_path=file_path,
@@ -247,7 +359,84 @@ def patch_file(
         module_globals="\n".join(ctx.module_globals) or "None",
         call_sites_summary=call_sites_summary,
         source_code=current_code,
+        sdk_instructions=sdk_instructions,
     )
+
+    extra_sections: list[str] = []
+
+    relevant_fixes = _select_relevant_learned_fixes(
+        file_path, ctx, state, base_dir=base_dir, limit=2
+    )
+    learned_fixes_section = _format_learned_fixes_section(relevant_fixes)
+    if learned_fixes_section:
+        extra_sections.append(learned_fixes_section)
+
+    rule_map = {r.rule_id: r for r in state.rules}
+    triggered_symbols: list[str] = []
+    seen_symbols: set[str] = set()
+    for cs in ctx.call_sites:
+        for rid in cs.matched_rule_ids:
+            rule = rule_map.get(rid)
+            clean_sym = rule.target_symbol.split("(")[0].strip() if rule and rule.target_symbol else ""
+            if clean_sym and clean_sym not in seen_symbols:
+                seen_symbols.add(clean_sym)
+                triggered_symbols.append(clean_sym)
+        if cs.symbol and cs.symbol != "<runtime_warning>" and cs.symbol not in seen_symbols:
+            seen_symbols.add(cs.symbol)
+            triggered_symbols.append(cs.symbol)
+
+    if not triggered_symbols:
+        for r in state.rules:
+            clean_sym = r.target_symbol.split("(")[0].strip() if r.target_symbol else ""
+            if clean_sym:
+                root = clean_sym.split(".")[0].strip()
+                if root and any(re.search(rf"\b{re.escape(root)}\b", imp) for imp in ctx.imports):
+                    if clean_sym not in seen_symbols:
+                        seen_symbols.add(clean_sym)
+                        triggered_symbols.append(clean_sym)
+        for cs in ctx.call_sites:
+            for warn in cs.deprecation_warnings:
+                m_sym = re.search(r"([A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_.]*)", warn)
+                if m_sym and m_sym.group(1) not in seen_symbols:
+                    seen_symbols.add(m_sym.group(1))
+                    triggered_symbols.append(m_sym.group(1))
+
+    git_cwd = str(git_repo_root or repo_root)
+    git_examples: list[str] = []
+    remaining_chars = 1500
+    for target_symbol in triggered_symbols:
+        if remaining_chars <= 0:
+            break
+        ex = get_git_style_examples(git_cwd, target_symbol, max_chars=remaining_chars)
+        if ex and ex not in git_examples:
+            git_examples.append(ex)
+            remaining_chars -= len(ex)
+    if not git_examples:
+        sdk_roots_in_ctx = {
+            r.target_symbol.split(".")[0].split("(")[0].strip()
+            for r in state.rules
+            if r.target_symbol
+        }
+        for root in sorted(sdk_roots_in_ctx):
+            if remaining_chars <= 0:
+                break
+            if root and any(re.search(rf"\b{re.escape(root)}\b", imp) for imp in ctx.imports):
+                ex = get_git_style_examples(git_cwd, root, max_chars=remaining_chars)
+                if ex and ex not in git_examples:
+                    git_examples.append(ex)
+                    remaining_chars -= len(ex)
+    if git_examples:
+        extra_sections.append(
+            "PRIOR IN-REPO MIGRATION EXAMPLES:\n"
+            + "\n\n".join(f"```diff\n{ex}\n```" for ex in git_examples)
+        )
+
+    if extra_sections:
+        prompt = prompt.replace(
+            "\nInstructions:\n",
+            "\n" + "\n\n".join(extra_sections) + "\n\nInstructions:\n",
+            1,
+        )
 
     resp = router.complete(
         prompt=prompt,
@@ -263,11 +452,12 @@ def patch_file(
     patched_code = current_code
 
     if not matches:
-        # If model returned full code block instead, handle fallback
+        # Only accept a full-file python block fallback if it contains real code (not a comment stub)
         if "```python" in resp.content:
             extracted = resp.content.split("```python")[1].split("```")[0].strip()
-            ast.parse(extracted)
-            patched_code = extracted
+            tree = ast.parse(extracted)
+            if tree.body and len(extracted.splitlines()) >= max(1, len(current_code.splitlines()) // 2):
+                patched_code = extracted
     else:
         for search_block, replace_block in matches:
             success, patched_code, reason = apply_search_replace_patch(
@@ -301,6 +491,98 @@ def patch_file(
     return method, patched_code
 
 
+def _normalize_pyright_err_file(raw_err_file: str, repo_root: Path) -> str:
+    """Normalize Pyright diagnostic file path relative to repo_root."""
+    if raw_err_file.startswith("/workspace/"):
+        return raw_err_file[len("/workspace/"):].lstrip("/")
+    try:
+        return Path(raw_err_file).resolve().relative_to(repo_root.resolve()).as_posix()
+    except Exception:
+        return raw_err_file.lstrip("/")
+
+
+def run_pyright_fast_gate(
+    batch: FileBatch,
+    repo_root: Path,
+    state: AgentState,
+    exec_fn: Any,
+    router: LLMRouter,
+) -> tuple[bool, int]:
+    """Run Pyright on batch.files, attempt surgical fast repair on errors, and re-check."""
+    if exec_fn is None or not batch.files:
+        return True, 0
+
+    batch_args = ["/workspace/" + f for f in batch.files]
+    pyright_cmd = [
+        "/opt/venv-new/bin/pyright",
+        "--pythonpath",
+        "/opt/venv-new/bin/python",
+        "--outputjson",
+    ] + batch_args
+    _, p_out = exec_fn(pyright_cmd)
+    type_clean = True
+    remaining_errors = 0
+
+    try:
+        j_start = p_out.find("{")
+        if j_start != -1:
+            p_data, _ = json.JSONDecoder().raw_decode(p_out, j_start)
+            errs = [
+                d for d in p_data.get("generalDiagnostics", [])
+                if d.get("severity") == "error"
+            ]
+            if errs:
+                type_clean = False
+                remaining_errors = len(errs)
+                for d in errs:
+                    err_file = _normalize_pyright_err_file(d.get("file", ""), repo_root)
+                    if err_file in batch.files:
+                        f_path = repo_root / err_file
+                        cur_src = f_path.read_text(encoding="utf-8")
+                        fix_prompt = (
+                            f"Pyright reported a type error in `{err_file}` after migration:\n"
+                            f"- Line {d.get('range', {}).get('start', {}).get('line', 0) + 1}: {d.get('message')}\n\n"
+                            f"Current source:\n```python\n{cur_src}\n```\n\n"
+                            "Provide surgical Search/Replace blocks to fix this type error."
+                        )
+                        fix_resp = router.complete(
+                            prompt=fix_prompt,
+                            system_prompt=TIER2_SYSTEM_PROMPT,
+                            model_tier="flash",
+                            max_tokens=2000,
+                        )
+                        router.track(state, fix_resp)
+                        for s_b, r_b in SEARCH_REPLACE_PATTERN.findall(fix_resp.content):
+                            ok, new_src, _ = apply_search_replace_patch(cur_src, s_b, r_b)
+                            if ok:
+                                ast.parse(new_src)
+                                f_path.write_text(new_src, encoding="utf-8")
+                                cur_src = new_src
+                                if batch.patch_method == "codemod":
+                                    batch.patch_method = "hybrid"
+
+                _, p_out2 = exec_fn(pyright_cmd)
+                j2 = p_out2.find("{")
+                if j2 != -1:
+                    p_data2, _ = json.JSONDecoder().raw_decode(p_out2, j2)
+                    errs2 = [
+                        d for d in p_data2.get("generalDiagnostics", [])
+                        if d.get("severity") == "error"
+                    ]
+                    remaining_errors = len(errs2)
+                    type_clean = remaining_errors == 0
+                    if not type_clean:
+                        batch.review_reasons.append(
+                            f"Pyright reported {remaining_errors} error(s) after Phase 3 fast repair"
+                        )
+    except Exception:
+        pass
+
+    if type_clean:
+        batch.status = "type_checked"
+    return type_clean, remaining_errors
+
+
 def run_phase3(
     state: AgentState,
     exec_fn: Optional[Any] = None,
@@ -313,6 +595,8 @@ def run_phase3(
 
     repo_root = Path(base_dir) / state.repo_path
 
+    sdk_roots = {r.target_symbol.split(".")[0] for r in state.rules if r.target_symbol}
+
     for batch in state.batches:
         batch_methods = set()
         for fp in batch.files:
@@ -320,11 +604,16 @@ def run_phase3(
                 fp,
                 FileContext(file_path=fp, imports=[], module_globals=[], call_sites=[]),
             )
-            # Skip files with no call sites, no module globals, and no SDK imports
-            if not ctx.call_sites and not ctx.module_globals:
+            has_sdk_import_or_global = any(
+                re.search(rf"\b{re.escape(root)}\b", item)
+                for root in sdk_roots
+                for item in (ctx.imports + ctx.module_globals)
+            )
+            # Skip files with no matched call sites and no SDK imports/globals
+            if not ctx.call_sites and not has_sdk_import_or_global:
                 continue
 
-            method, _ = patch_file(fp, repo_root, ctx, state, router)
+            method, _ = patch_file(fp, repo_root, ctx, state, router, base_dir=base_dir)
             batch_methods.add(method)
 
         if "hybrid" in batch_methods or ("llm" in batch_methods and "codemod" in batch_methods):
@@ -339,67 +628,7 @@ def run_phase3(
         batch.status = "patched"
 
         # Per-Batch Fast Gate: in-memory ast.parse + pyright on batch files
-        if exec_fn is not None and batch.files:
-            batch_args = ["/workspace/" + f for f in batch.files]
-            pyright_cmd = [
-                "/opt/venv-new/bin/pyright",
-                "--pythonpath",
-                "/opt/venv-new/bin/python",
-                "--outputjson",
-            ] + batch_args
-            p_code, p_out = exec_fn(pyright_cmd)
-            type_clean = True
-            try:
-                j_start = p_out.find("{")
-                if j_start != -1:
-                    p_data = json.loads(p_out[j_start:])
-                    errs = [
-                        d for d in p_data.get("generalDiagnostics", [])
-                        if d.get("severity") == "error"
-                    ]
-                    if errs:
-                        type_clean = False
-                        # Attempt fast repair for remaining pyright errors in batch files
-                        for d in errs:
-                            err_file = d.get("file", "").replace("/workspace/", "").lstrip("/")
-                            if err_file in batch.files:
-                                f_path = repo_root / err_file
-                                cur_src = f_path.read_text(encoding="utf-8")
-                                fix_prompt = (
-                                    f"Pyright reported a type error in `{err_file}` after migration:\n"
-                                    f"- Line {d.get('range', {}).get('start', {}).get('line', 0) + 1}: {d.get('message')}\n\n"
-                                    f"Current source:\n```python\n{cur_src}\n```\n\n"
-                                    "Provide surgical Search/Replace blocks to fix this type error."
-                                )
-                                fix_resp = router.complete(
-                                    prompt=fix_prompt,
-                                    system_prompt=TIER2_SYSTEM_PROMPT,
-                                    model_tier="flash",
-                                    max_tokens=2000,
-                                )
-                                router.track(state, fix_resp)
-                                for s_b, r_b in SEARCH_REPLACE_PATTERN.findall(fix_resp.content):
-                                    ok, new_src, _ = apply_search_replace_patch(cur_src, s_b, r_b)
-                                    if ok:
-                                        ast.parse(new_src)
-                                        f_path.write_text(new_src, encoding="utf-8")
-                                        cur_src = new_src
-                                        if batch.patch_method == "codemod":
-                                            batch.patch_method = "hybrid"
-                        # Re-check pyright after repair
-                        p_code2, p_out2 = exec_fn(pyright_cmd)
-                        j2 = p_out2.find("{")
-                        if j2 != -1:
-                            p_data2 = json.loads(p_out2[j2:])
-                            errs2 = [
-                                d for d in p_data2.get("generalDiagnostics", [])
-                                if d.get("severity") == "error"
-                            ]
-                            type_clean = len(errs2) == 0
-            except Exception:
-                pass
-            if type_clean:
-                batch.status = "type_checked"
+        run_pyright_fast_gate(batch, repo_root, state, exec_fn, router)
 
         # Commit each syntax- and type-clean batch
         try:
