@@ -37,16 +37,6 @@ from rich.table import Table
 from rich.text import Text
 import typer
 
-<<<<<<< HEAD:src/main.py
-from src.llm import LLMRouter
-from src.phase1_rules import run_phase1
-from src.phase2_impact import run_phase2
-from src.phase3_patcher import run_phase3
-from src.phase4_verify import run_phase4
-from src.report import compute_scorecard, render_audit_report
-from src.sandbox import DockerSandbox, capture_baseline
-from src.state import AgentState, load_checkpoint_for_repo, save_checkpoint
-=======
 from codelift.llm import LLMRouter
 from codelift.phase1_rules import run_phase1
 from codelift.phase2_impact import run_phase2
@@ -61,7 +51,6 @@ from codelift.state import (
     resolve_cache_dir,
     save_checkpoint,
 )
->>>>>>> origin/main:codelift/main.py
 
 app = typer.Typer(
     name="hybrid-migration-agent",
@@ -825,11 +814,7 @@ def main(
         prev_phase = from_phase - 1
         checkpoint_display = escape(str(resolve_cache_dir(cache_base_dir) / f"state_phase{prev_phase}.json"))
         try:
-<<<<<<< HEAD:src/main.py
-            state = load_checkpoint_for_repo(prev_phase, repo_path, base_dir=base_dir)
-=======
             state = load_checkpoint(prev_phase, base_dir=cache_base_dir)
->>>>>>> origin/main:codelift/main.py
             console.print(
                 f"[bold green]✔ Successfully loaded checkpoint for Phase {from_phase}:[/bold green] "
                 f"[cyan]{checkpoint_display}[/cyan]\n"

@@ -3,16 +3,22 @@
 import ast
 import hashlib
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any, Optional
 
 from codelift.llm import LLMRouter
+from codelift.phase2_impact import build_dependency_graph
 from codelift.phase3_patcher import apply_search_replace_patch, SEARCH_REPLACE_PATTERN
 from codelift.state import AgentState, FileBatch, LearnedFix, save_checkpoint
 
+logger = logging.getLogger(__name__)
+
 MAX_RETRIES = 3
+MAX_TRACEBACK_LINES_PER_TEST = int(os.getenv("CODELIFT_MAX_TRACEBACK_LINES_PER_TEST", "80"))
 
 SELF_HEALING_SYSTEM_PROMPT = """You are a senior debugging engineer fixing integration test failures post-SDK migration.
 You will be provided with failing test tracebacks, along with the source code of both caller and callee modules.
@@ -60,6 +66,26 @@ def compute_error_hash(tb: str) -> str:
     """Compute SHA-256 hash of normalized error message."""
     norm = normalize_traceback(tb)
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+
+
+def _truncate_traceback(tb: str, max_lines: int = MAX_TRACEBACK_LINES_PER_TEST) -> str:
+    if max_lines < 1:
+        raise ValueError("max_lines must be positive")
+
+    lines = tb.splitlines()
+    test_starts = [
+        index
+        for index, line in enumerate(lines)
+        if re.match(r"^_{3,}.*_{3,}\s*$", line)
+    ]
+    if not test_starts:
+        return "\n".join(lines[-max_lines:])
+
+    truncated = lines[:test_starts[0]][-max_lines:]
+    for index, start in enumerate(test_starts):
+        end = test_starts[index + 1] if index + 1 < len(test_starts) else len(lines)
+        truncated.extend(lines[start:end][-max_lines:])
+    return "\n".join(truncated)
 
 
 def parse_pytest_failures(output: str) -> set[str]:
@@ -265,7 +291,7 @@ def _assign_confidence(state: AgentState, coverage: dict[str, int]) -> None:
 
         if batch.review_reasons:
             batch.confidence = "NEEDS REVIEW"
-        elif batch.patch_method in ("codemod", "llm", "hybrid", None):
+        else:
             batch.confidence = "HIGH CONFIDENCE"
 
 
@@ -375,7 +401,10 @@ def run_phase4(
     # If all tests pass (except baseline failures) and pytest exited cleanly (or only baseline failures failed), mark batches verified
     if not new_failures and (exit_code == 0 or (bool(failures) and failures <= state.baseline_failed_tests)):
         for batch in state.batches:
-            batch.status = "verified"
+            if batch.status == "type_checked":
+                batch.status = "verified"
+            else:
+                batch.review_reasons.append("Batch did not pass the Phase 3 type gate.")
         _assign_confidence(state, coverage)
         save_checkpoint(state, 4, base_dir=base_dir)
         return state
@@ -385,6 +414,7 @@ def run_phase4(
     last_target_batch: Optional[FileBatch] = None
     total_attempts = 0
     max_total_attempts = MAX_RETRIES * max(1, len(state.batches))
+    seen_error_hashes: set[str] = set()
     while new_failures and total_attempts < max_total_attempts:
         total_attempts += 1
 
@@ -405,24 +435,17 @@ def run_phase4(
                     candidate = match.group(1)
                     if (not known_files or candidate in known_files) and not _is_test_file(candidate):
                         failing_file = candidate
-                        break
-            if failing_file is None:
-                m_abs = re.search(r'File "([^"]+\.py)"', line)
-                if m_abs:
-                    try:
-                        candidate = Path(m_abs.group(1)).resolve().relative_to(resolved_repo).as_posix()
-                        if (not known_files or candidate in known_files) and not _is_test_file(candidate):
-                            failing_file = candidate
-                            break
-                    except Exception:
-                        pass
-            if failing_file is None:
-                for kf in sorted(known_files, key=len, reverse=True):
-                    if kf in line:
-                        failing_file = kf
-                        break
-            if failing_file is not None:
-                break
+            m_abs = re.search(r'File "([^"]+\.py)"', line)
+            if m_abs:
+                try:
+                    candidate = Path(m_abs.group(1)).resolve().relative_to(resolved_repo).as_posix()
+                    if (not known_files or candidate in known_files) and not _is_test_file(candidate):
+                        failing_file = candidate
+                except Exception:
+                    pass
+            for kf in sorted(known_files, key=len, reverse=True):
+                if kf in line:
+                    failing_file = kf
 
         if not failing_file and state.batches:
             non_test = [f for b in state.batches for f in b.files if not _is_test_file(f)]
@@ -431,6 +454,17 @@ def run_phase4(
             elif state.batches[0].files:
                 failing_file = state.batches[0].files[0]
 
+        if not state.batches:
+            if any(f.startswith("__pytest_infra_failure_exit_") for f in new_failures):
+                state.batches.append(
+                    FileBatch(
+                        batch_id=1,
+                        files=[],
+                        status="failed",
+                        review_reasons=["Test runner failed before collecting tests."],
+                    )
+                )
+            break
         target_batch = None
         for b in state.batches:
             if failing_file and failing_file in b.files:
@@ -445,6 +479,8 @@ def run_phase4(
 
         last_target_batch = target_batch
 
+        if not target_batch.files:
+            break
         if target_batch.retries >= MAX_RETRIES:
             target_batch.status = "failed"
             reason = f"Self-healing exhausted max retries ({MAX_RETRIES})"
@@ -457,7 +493,7 @@ def run_phase4(
         err_key = f"{model_tier}:{err_hash}"
 
         # Loop Breaker Check: abort if same model tier hits identical error hash repeatedly
-        if err_key in target_batch.error_hashes:
+        if err_key in seen_error_hashes or err_key in target_batch.error_hashes:
             target_batch.status = "failed"
             reason = "Self-healing loop broken: identical error hash repeated"
             if reason not in target_batch.review_reasons:
@@ -466,6 +502,7 @@ def run_phase4(
 
         target_batch.error_hashes.append(err_key)
         target_batch.retries += 1
+        seen_error_hashes.add(err_key)
 
         # Pack caller and callee scopes dynamically from batch/repo files
         caller_path = failing_file or (target_batch.files[0] if target_batch.files else "app/services.py")
@@ -494,7 +531,7 @@ def run_phase4(
         callee_label = f"{callee_path} (READ-ONLY TEST FILE - DO NOT PATCH)" if _is_test_file(callee_path) else callee_path
 
         heal_prompt = SELF_HEALING_USER_PROMPT.format(
-            traceback=output,
+            traceback=_truncate_traceback(output),
             caller_path=caller_path,
             caller_code=caller_code,
             callee_path=callee_label,
@@ -514,10 +551,18 @@ def run_phase4(
         allowed_patch_files = (
             set(all_repo_files) | set(state.file_contexts.keys())
         ) - {f for f in (set(all_repo_files) | set(state.file_contexts.keys())) if _is_test_file(f)}
-        patches = SEARCH_REPLACE_PATTERN.findall(resp.content)
+        response_content = resp.content if isinstance(resp.content, str) else ""
+        patches = SEARCH_REPLACE_PATTERN.findall(response_content)
         modified_files = []
         retry_applied_fixes: list[tuple[str, str, str]] = []
         for s_b, r_b in patches:
+            matches_caller = s_b in caller_code
+            matches_callee = bool(callee_code) and s_b in callee_code
+            if matches_caller and matches_callee:
+                target_batch.review_reasons.append(
+                    "Skipped ambiguous self-healing patch that matches both caller and callee."
+                )
+                continue
             s_ok, new_caller, _ = apply_search_replace_patch(caller_code, s_b, r_b)
             if s_ok and (not allowed_patch_files or caller_path in allowed_patch_files) and not _is_test_file(caller_path):
                 try:
@@ -552,7 +597,7 @@ def run_phase4(
         current_new_failures = failures - state.baseline_failed_tests
 
         # Anti-Regression Rollback: If failures increased, roll back modified files
-        if len(current_new_failures) > prev_failures_count and modified_files:
+        if not current_new_failures < new_failures and modified_files:
             try:
                 subprocess.run(
                     ["git", "checkout", "--"] + modified_files,
@@ -592,7 +637,10 @@ def run_phase4(
                 if pending_verified_fixes:
                     _record_learned_fixes(state, pending_verified_fixes, base_dir)
                 for b in state.batches:
-                    b.status = "verified"
+                    if b.status == "type_checked":
+                        b.status = "verified"
+                    else:
+                        b.review_reasons.append("Batch did not pass the Phase 3 type gate.")
                 break
 
     if new_failures:
@@ -603,8 +651,6 @@ def run_phase4(
             )
             if b.status == "failed" or b is last_target_batch or has_failing_file:
                 b.status = "failed"
-            else:
-                b.status = "verified"
 
     _assign_confidence(state, coverage)
     save_checkpoint(state, 4, base_dir=base_dir)

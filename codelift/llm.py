@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Literal
 from pydantic import BaseModel
 import requests
@@ -41,6 +43,17 @@ PRICING = {
     "pro_default": {"input": 1.25 / 1_000_000, "output": 5.00 / 1_000_000},
 }
 
+def _retry_after_seconds(value: str) -> float | None:
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError, OverflowError):
+            return None
 
 def _load_dotenv_if_present() -> None:
     """Load KEY=VALUE pairs from local .env files without overwriting existing env vars."""
@@ -249,6 +262,7 @@ class LLMRouter:
             "messages": messages,
             "max_tokens": effective_max_tokens,
             "temperature": temperature,
+            "usage": {"include": True},
         }
         if self.is_gemini:
             # Keep thinking budget compact so output does not truncate on thinking tokens
@@ -269,10 +283,12 @@ class LLMRouter:
             if self.is_gemini
             else []
         )
-        attempts_total = max(max_retries, len(fallback_queue) + 2, 6)
+        attempts_total = max(max_retries, len(fallback_queue) + 2)
 
         last_err = None
+        attempts = 0
         for attempt in range(attempts_total):
+            attempts = attempt + 1
             try:
                 resp = requests.post(
                     f"{self.base_url}/chat/completions",
@@ -282,11 +298,14 @@ class LLMRouter:
                 )
             except Exception as e:
                 last_err = str(e)
-                time.sleep(1.5 if "SSL" in last_err else min(2 ** attempt, 8))
+                if attempt < attempts_total - 1:
+                    time.sleep(1.5 if "SSL" in last_err else min(2 ** attempt, 8))
                 continue
 
-            if resp.status_code in (400, 401, 403):
-                raise RuntimeError(f"Non-retryable LLM API error {resp.status_code}: {resp.text}")
+            if resp.status_code in (400, 401, 403) or (
+                resp.status_code == 404 and not (self.is_gemini and fallback_queue)
+            ):
+                raise RuntimeError(f"HTTP {resp.status_code}: {resp.text}")
 
             if resp.status_code == 200:
                 try:
@@ -299,7 +318,8 @@ class LLMRouter:
                     tokens_out = int(usage.get("completion_tokens") or 0)
                 except Exception as e:
                     last_err = str(e)
-                    time.sleep(min(2 ** attempt, 8))
+                    if attempt < attempts_total - 1:
+                        time.sleep(min(2 ** attempt, 8))
                     continue
 
                 actual_model = payload["model"]
@@ -338,9 +358,15 @@ class LLMRouter:
                 if self.is_gemini and resp.status_code in (404, 429, 503) and fallback_queue:
                     payload["model"] = fallback_queue.pop(0)
                     continue
-                time.sleep(min(2 ** attempt, 8))
+                if attempt < attempts_total - 1:
+                    delay = min(2 ** attempt, 8)
+                    if resp.status_code == 429:
+                        retry_after = _retry_after_seconds(resp.headers.get("Retry-After", ""))
+                        if retry_after is not None:
+                            delay = retry_after
+                    time.sleep(delay)
 
-        raise RuntimeError(f"LLM request failed after {attempts_total} attempts: {last_err}")
+        raise RuntimeError(f"LLM request failed after {attempts} attempts: {last_err}")
 
     def track(self, state: AgentState, resp: LLMResponse) -> None:
         """Update AgentState token usage and costs."""

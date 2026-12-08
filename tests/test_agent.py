@@ -10,27 +10,6 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-<<<<<<< HEAD
-from src.llm import LLMResponse, LLMRouter
-from src.phase2_impact import (
-    analyze_file,
-    build_dependency_graph,
-    compute_cycle_safe_batches,
-    run_pyright_oracle,
-)
-from src.phase1_rules import extract_rules_from_changelog, ground_rules_against_sdk
-from src.phase3_patcher import apply_narrow_codemod, apply_search_replace_patch, patch_file, run_phase3
-from src.report import compute_scorecard, render_audit_report
-from src.sandbox import DockerSandbox, capture_baseline
-from src.phase4_verify import compute_error_hash, parse_pytest_coverage, parse_pytest_failures, run_phase4
-from src.state import (
-    AgentState,
-    CallSite,
-    FileBatch,
-    FileContext,
-    MigrationRule,
-    load_checkpoint_for_repo,
-=======
 from rich.console import Console
 
 from codelift.llm import (
@@ -48,6 +27,7 @@ from codelift.migrate_cli import (
 )
 from codelift.phase2_impact import (
     analyze_file,
+    build_dependency_graph,
     compute_cycle_safe_batches,
     discover_python_files,
     ensure_pyright_config,
@@ -55,6 +35,7 @@ from codelift.phase2_impact import (
     run_phase2,
     run_pyright_oracle,
 )
+from codelift.phase1_rules import extract_rules_from_changelog, ground_rules_against_sdk
 from codelift.phase3_patcher import (
     SEARCH_REPLACE_PATTERN,
     apply_narrow_codemod,
@@ -73,7 +54,7 @@ from codelift.phase4_verify import (
     run_full_tests,
     run_phase4,
 )
-from codelift.report import render_audit_report
+from codelift.report import compute_scorecard, render_audit_report
 from codelift.sandbox import DockerSandbox, capture_baseline, parse_baseline_warnings
 from codelift.state import (
     AgentState,
@@ -85,7 +66,7 @@ from codelift.state import (
     MigrationRule,
     get_repo_cache_dir,
     load_checkpoint,
->>>>>>> origin/main
+    load_checkpoint_for_repo,
     save_checkpoint,
 )
 
@@ -544,7 +525,7 @@ class TestPhase1RuleGrounding(unittest.TestCase):
             model="test",
         )
 
-        with self.assertLogs("src.phase1_rules", level="WARNING") as logs:
+        with self.assertLogs("codelift.phase1_rules", level="WARNING") as logs:
             rules = extract_rules_from_changelog("changelog", "openai>=1.0.0", router=router)
 
         self.assertEqual([rule.rule_id for rule in rules], ["valid"])
@@ -563,13 +544,13 @@ class TestDockerSandboxFallback(unittest.TestCase):
     def test_local_fallback_maps_paths_and_logs_start_failure(self):
         with tempfile.TemporaryDirectory() as td:
             sandbox = DockerSandbox(td, auto_start=False)
-            with self.assertLogs("src.sandbox", level="ERROR") as logs:
-                with patch("src.sandbox.docker.from_env", side_effect=RuntimeError("image not built")):
+            with self.assertLogs("codelift.sandbox", level="ERROR") as logs:
+                with patch("codelift.sandbox.docker.from_env", side_effect=RuntimeError("image not built")):
                     sandbox.start()
 
             run_result = MagicMock(returncode=0, stdout="", stderr="")
-            with patch("src.sandbox.shutil.which", return_value="/usr/bin/python"):
-                with patch("src.sandbox.subprocess.run", return_value=run_result) as run:
+            with patch("codelift.sandbox.shutil.which", return_value="/usr/bin/python"):
+                with patch("codelift.sandbox.subprocess.run", return_value=run_result) as run:
                     sandbox.exec(
                         ["/opt/venv-new/bin/python", "-c", "print('/workspace/example.py')"],
                         workdir="/workspace/app",
@@ -593,17 +574,17 @@ class TestLLMUsageReporting(unittest.TestCase):
             }),
         )
 
-        with patch("src.llm.requests.post", return_value=response) as post:
-            result = LLMRouter(api_key="test").complete("prompt")
+        with patch("codelift.llm.requests.post", return_value=response) as post:
+            result = LLMRouter(api_key="test", use_cache=False).complete("prompt")
 
         self.assertEqual(result.cost_usd, 0.01)
         self.assertEqual(post.call_args.kwargs["json"]["usage"], {"include": True})
 
     def test_non_retryable_http_errors_are_not_retried(self):
         response = MagicMock(status_code=401, text="unauthorized")
-        with patch("src.llm.requests.post", return_value=response) as post:
+        with patch("codelift.llm.requests.post", return_value=response) as post:
             with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
-                LLMRouter(api_key="test").complete("prompt", max_retries=3)
+                LLMRouter(api_key="test", use_cache=False).complete("prompt", max_retries=3)
 
         self.assertEqual(post.call_count, 1)
 
@@ -616,9 +597,9 @@ class TestLLMUsageReporting(unittest.TestCase):
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.0},
             }),
         )
-        with patch("src.llm.requests.post", side_effect=[limited, success]) as post:
-            with patch("src.llm.time.sleep") as sleep:
-                LLMRouter(api_key="test").complete("prompt", max_retries=2)
+        with patch("codelift.llm.requests.post", side_effect=[limited, success]) as post:
+            with patch("codelift.llm.time.sleep") as sleep:
+                LLMRouter(api_key="test", use_cache=False).complete("prompt", max_retries=2)
 
         self.assertEqual(post.call_count, 2)
         sleep.assert_called_once_with(7.0)
@@ -627,8 +608,8 @@ class TestLLMUsageReporting(unittest.TestCase):
 class TestBaselineTag(unittest.TestCase):
     def test_baseline_git_errors_are_logged(self):
         state = AgentState(repo_path="repo", target_sdk="openai>=1.0.0")
-        with patch("src.sandbox.subprocess.run", side_effect=RuntimeError("git unavailable")):
-            with self.assertLogs("src.sandbox", level="ERROR") as logs:
+        with patch("codelift.sandbox.subprocess.run", side_effect=RuntimeError("git unavailable")):
+            with self.assertLogs("codelift.sandbox", level="ERROR") as logs:
                 returned = capture_baseline(
                     state,
                     exec_fn=lambda cmd: (0, ""),
@@ -656,7 +637,7 @@ class TestBaselineTag(unittest.TestCase):
             subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
             subprocess.run(["git", "commit", "-m", "migration"], cwd=repo, check=True, capture_output=True)
 
-            with self.assertLogs("src.sandbox", level="WARNING") as logs:
+            with self.assertLogs("codelift.sandbox", level="WARNING") as logs:
                 capture_baseline(
                     AgentState(repo_path=td, target_sdk="openai>=1.0.0"),
                     exec_fn=lambda cmd: (0, ""),
@@ -925,14 +906,16 @@ class TestPhase2PyrightOracle(unittest.TestCase):
             'pyright stderr: {"not": "pyright output"}'
         )
 
-        diagnostics = run_pyright_oracle("repo", exec_fn=lambda cmd: (1, output))
+        ok, diagnostics = run_pyright_oracle("repo", exec_fn=lambda cmd: (1, output))
 
+        self.assertTrue(ok)
         self.assertEqual(len(diagnostics["app/module.py"]), 1)
 
     def test_invalid_pyright_output_is_logged(self):
-        with self.assertLogs("src.phase2_impact", level="WARNING") as logs:
-            diagnostics = run_pyright_oracle("repo", exec_fn=lambda cmd: (1, "not json"))
+        with self.assertLogs("codelift.phase2_impact", level="WARNING") as logs:
+            ok, diagnostics = run_pyright_oracle("repo", exec_fn=lambda cmd: (1, "not json"))
 
+        self.assertFalse(ok)
         self.assertEqual(diagnostics, {})
         self.assertIn("did not contain JSON", logs.output[0])
 
@@ -1374,7 +1357,7 @@ class TestPhase4SelfHealingAndGuards(unittest.TestCase):
                 model="test",
             )
 
-            with patch("src.phase4_verify.compute_error_hash", return_value="same-error"):
+            with patch("codelift.phase4_verify.compute_error_hash", return_value="same-error"):
                 run_phase4(
                     state,
                     exec_fn=lambda cmd: next(outputs),
@@ -1896,6 +1879,13 @@ class TestContextUpgrades(unittest.TestCase):
             )
             patch_file("app.py", git_repo, ctx, st, p3_router, base_dir=root)
             self.assertIn("PRIOR IN-REPO MIGRATION EXAMPLES:", p3_router.complete.call_args.kwargs["prompt"])
+            subprocess.run(["git", "add", "app.py"], cwd=git_repo, check=True, capture_output=True)
+            subprocess.run(
+                ["git", "commit", "-m", "apply migration patch"],
+                cwd=git_repo,
+                check=True,
+                capture_output=True,
+            )
 
             # Verify checkpoint serialization & backward compatibility
             state = AgentState(

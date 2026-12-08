@@ -21,23 +21,6 @@
 
 ## Architecture
 
-<<<<<<< HEAD
-1. **Phase 0 — Dual-Venv Docker Sandbox & Baseline Capture (`src/sandbox.py`)**
-   - Pre-baked `sandbox/Dockerfile` with `/opt/venv-old` (`openai==0.28.1`) and `/opt/venv-new` (`openai>=1.0.0`, `pytest-cov`, `pyright`).
-   - Captures pre-existing failing tests (`baseline_failed_tests`) and tags `pre-migration-baseline`.
-2. **Phase 1 — Changelog Ingestion & SDK Grounding (`src/phase1_rules.py`)**
-   - Extracts structured `MigrationRule` schemas from migration guides and verifies target symbols via `importlib` + `inspect.signature` inside `/opt/venv-new/bin/python`.
-3. **Phase 2 — Impact Analysis & Cycle-Safe Ordering (`src/phase2_impact.py`)**
-   - Combines Pyright JSON diagnostics with Python `ast` extraction (imports, depth-0 `module_globals`, call sites) and NetworkX Tarjan SCC condensation (`nx.condensation`) to patch leaf dependencies first and group circular imports into a single `FileBatch`.
-4. **Phase 3 — Hybrid Patching Engine (`src/phase3_patcher.py`)**
-   - **Tier 1 (`libcst`)**: Narrow deterministic codemod (`DirectRenameTransformer`) at `$0` LLM cost for 1-to-1 renames.
-   * **Tier 2 (LLM Search/Replace)**: Scoped context packing + 2-tier matcher (exact + whitespace-normalized).
-   - **Per-Batch Fast Gate**: In-memory `ast.parse()` + Pyright; batches that fail the gate receive a `wip:` commit prefix and review reason.
-5. **Phase 4 — Post-Graph Verification & Bounded Self-Healing (`src/phase4_verify.py`)**
-   - Runs `/opt/venv-new/bin/pytest --cov=app` across the full repo, filters `baseline_failed_tests`, and uses bounded retries (`MAX_RETRIES=3`) with Flash → Pro escalation, SHA-256 error-hash loop breaking, and `git checkout` anti-regression rollback.
-6. **Audit Report (`src/report.py`)**
-   - Renders `audit_report.md` via Jinja2 with scorecard metrics, deterministic confidence badges (`HIGH CONFIDENCE` vs `NEEDS REVIEW`), and `git diff pre-migration-baseline..HEAD`.
-=======
 | Phase | Module | Responsibility |
 | :--- | :--- | :--- |
 | **Phase 0** | `codelift/sandbox.py` | Dual-venv container setup, `pre-migration-baseline` git tag, baseline failure isolation, and runtime `DeprecationWarning` / `FutureWarning` capture (`.agent_cache/baseline.json`) |
@@ -76,7 +59,6 @@ api-migration-agent/
 ```
 
 ---
->>>>>>> origin/main
 
 ## Quickstart
 

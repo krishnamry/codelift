@@ -1,25 +1,14 @@
 """Core Data Contracts for Hybrid API Migration Agent."""
 
-<<<<<<< HEAD:src/state.py
+import hashlib
 import json
 import logging
-=======
->>>>>>> origin/main:codelift/state.py
-import hashlib
 from pathlib import Path
 import subprocess
 from typing import Literal
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
-
-
-def _repo_cache_dir(base_dir: Path | str, repo_path: Path | str) -> Path:
-    resolved_repo = (Path(base_dir) / repo_path).resolve()
-    repo_key = hashlib.sha256(str(resolved_repo).encode("utf-8")).hexdigest()[:16]
-    return Path(base_dir) / ".agent_cache" / repo_key
-
-
 class MigrationRule(BaseModel):
     rule_id: str
     target_symbol: str
@@ -106,11 +95,11 @@ def get_repo_cache_dir(base_dir: Path | str, repo_root: Path | str) -> Path:
 
 def save_checkpoint(state: AgentState, phase: int, base_dir: Path | str = ".") -> Path:
     """Save the agent state checkpoint to .agent_cache/state_phase{phase}.json."""
-<<<<<<< HEAD:src/state.py
-    cache_dir = _repo_cache_dir(base_dir, state.repo_path)
-=======
-    cache_dir = resolve_cache_dir(base_dir)
->>>>>>> origin/main:codelift/state.py
+    base_path = Path(base_dir)
+    if base_path.name == ".agent_cache" or base_path.parent.name == ".agent_cache":
+        cache_dir = resolve_cache_dir(base_path)
+    else:
+        cache_dir = get_repo_cache_dir(base_path, state.repo_path)
     cache_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_file = cache_dir / f"state_phase{phase}.json"
     checkpoint_data = state.model_dump(mode="json")
@@ -135,8 +124,12 @@ def save_checkpoint(state: AgentState, phase: int, base_dir: Path | str = ".") -
 
 def load_checkpoint(phase: int, base_dir: Path | str = ".") -> AgentState:
     """Load the agent state checkpoint from .agent_cache/state_phase{phase}.json."""
-<<<<<<< HEAD:src/state.py
-    checkpoint_file = Path(base_dir) / ".agent_cache" / f"state_phase{phase}.json"
+    cache_dir = resolve_cache_dir(base_dir)
+    checkpoint_file = cache_dir / f"state_phase{phase}.json"
+    if not checkpoint_file.exists() and Path(base_dir).name != ".agent_cache":
+        candidates = sorted(cache_dir.glob(f"*/state_phase{phase}.json"))
+        if len(candidates) == 1:
+            checkpoint_file = candidates[0]
     return _load_checkpoint_file(checkpoint_file, phase, base_dir)
 
 
@@ -146,7 +139,7 @@ def load_checkpoint_for_repo(
     base_dir: Path | str = ".",
 ) -> AgentState:
     """Load a repository-scoped checkpoint, falling back to the legacy cache location."""
-    checkpoint_file = _repo_cache_dir(base_dir, repo_path) / f"state_phase{phase}.json"
+    checkpoint_file = get_repo_cache_dir(base_dir, repo_path) / f"state_phase{phase}.json"
     if not checkpoint_file.exists():
         legacy_checkpoint = Path(base_dir) / ".agent_cache" / f"state_phase{phase}.json"
         if not legacy_checkpoint.exists():
@@ -165,10 +158,6 @@ def _load_checkpoint_file(
     phase: int,
     base_dir: Path | str,
 ) -> AgentState:
-=======
-    cache_dir = resolve_cache_dir(base_dir)
-    checkpoint_file = cache_dir / f"state_phase{phase}.json"
->>>>>>> origin/main:codelift/state.py
     if not checkpoint_file.exists():
         raise FileNotFoundError(f"Checkpoint for phase {phase} does not exist at {checkpoint_file}")
     with open(checkpoint_file, "r", encoding="utf-8") as f:
