@@ -1,7 +1,10 @@
 """Core Data Contracts for Hybrid API Migration Agent."""
 
+<<<<<<< HEAD:src/state.py
 import json
 import logging
+=======
+>>>>>>> origin/main:codelift/state.py
 import hashlib
 from pathlib import Path
 import subprocess
@@ -29,6 +32,19 @@ class MigrationRule(BaseModel):
     verified_against_sdk: bool = False
 
 
+class DeprecationSignal(BaseModel):
+    file_path: str
+    lineno: int
+    message: str
+
+
+class LearnedFix(BaseModel):
+    rule_id: str
+    before_snippet: str
+    after_snippet: str
+    source_file: str
+
+
 class CallSite(BaseModel):
     file_path: str
     symbol: str
@@ -38,6 +54,7 @@ class CallSite(BaseModel):
     source_snippet: str
     matched_rule_ids: list[str]
     pyright_errors: list[str] = Field(default_factory=list)
+    deprecation_warnings: list[str] = Field(default_factory=list)
 
 
 class FileContext(BaseModel):
@@ -63,16 +80,37 @@ class AgentState(BaseModel):
     target_sdk: str
     rules: list[MigrationRule] = Field(default_factory=list)
     baseline_failed_tests: set[str] = Field(default_factory=set)
+    baseline_warnings: list[DeprecationSignal] = Field(default_factory=list)
+    learned_fixes: list[LearnedFix] = Field(default_factory=list)
     file_contexts: dict[str, FileContext] = Field(default_factory=dict)
     batches: list[FileBatch] = Field(default_factory=list)
     total_tokens_in: int = 0
     total_tokens_out: int = 0
     total_cost_usd: float = 0.0
+    pyright_ok: bool = True
+
+
+def resolve_cache_dir(base_dir: Path | str = ".") -> Path:
+    """Resolve the .agent_cache directory, avoiding nested .agent_cache paths."""
+    p = Path(base_dir)
+    if p.parent.name == ".agent_cache" or p.name == ".agent_cache":
+        return p
+    return p / ".agent_cache"
+
+
+def get_repo_cache_dir(base_dir: Path | str, repo_root: Path | str) -> Path:
+    """Return a repo-scoped cache directory under .agent_cache/<repo_hash>."""
+    repo_hash = hashlib.sha256(str(Path(repo_root).resolve()).encode()).hexdigest()[:12]
+    return Path(base_dir) / ".agent_cache" / repo_hash
 
 
 def save_checkpoint(state: AgentState, phase: int, base_dir: Path | str = ".") -> Path:
     """Save the agent state checkpoint to .agent_cache/state_phase{phase}.json."""
+<<<<<<< HEAD:src/state.py
     cache_dir = _repo_cache_dir(base_dir, state.repo_path)
+=======
+    cache_dir = resolve_cache_dir(base_dir)
+>>>>>>> origin/main:codelift/state.py
     cache_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_file = cache_dir / f"state_phase{phase}.json"
     checkpoint_data = state.model_dump(mode="json")
@@ -97,6 +135,7 @@ def save_checkpoint(state: AgentState, phase: int, base_dir: Path | str = ".") -
 
 def load_checkpoint(phase: int, base_dir: Path | str = ".") -> AgentState:
     """Load the agent state checkpoint from .agent_cache/state_phase{phase}.json."""
+<<<<<<< HEAD:src/state.py
     checkpoint_file = Path(base_dir) / ".agent_cache" / f"state_phase{phase}.json"
     return _load_checkpoint_file(checkpoint_file, phase, base_dir)
 
@@ -126,6 +165,10 @@ def _load_checkpoint_file(
     phase: int,
     base_dir: Path | str,
 ) -> AgentState:
+=======
+    cache_dir = resolve_cache_dir(base_dir)
+    checkpoint_file = cache_dir / f"state_phase{phase}.json"
+>>>>>>> origin/main:codelift/state.py
     if not checkpoint_file.exists():
         raise FileNotFoundError(f"Checkpoint for phase {phase} does not exist at {checkpoint_file}")
     with open(checkpoint_file, "r", encoding="utf-8") as f:

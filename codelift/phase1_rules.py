@@ -6,8 +6,8 @@ from pathlib import Path
 import re
 from typing import Any, Optional
 
-from src.llm import LLMRouter
-from src.state import AgentState, MigrationRule, save_checkpoint
+from codelift.llm import LLMRouter
+from codelift.state import AgentState, MigrationRule, save_checkpoint
 
 logger = logging.getLogger(__name__)
 
@@ -55,9 +55,24 @@ import inspect
 import json
 import sys
 
+if "/workspace" not in sys.path:
+    sys.path.insert(0, "/workspace")
+
 raw_input = sys.argv[1]
 rules = json.loads(raw_input)
 results = {}
+
+# Collect candidate SDK root module names from rules
+sdk_modules = []
+for r in rules:
+    for key in ("target_symbol", "replacement_symbol"):
+        val = (r.get(key) or "").split("(")[0].strip()
+        if val and "." in val:
+            root = val.split(".")[0]
+            if root not in ("client", "response", "self") and root not in sdk_modules:
+                sdk_modules.append(root)
+if "openai" not in sdk_modules:
+    sdk_modules.append("openai")
 
 for r in rules:
     sym = r.get("replacement_symbol")
@@ -85,27 +100,30 @@ for r in rules:
     except Exception:
         found = False
 
-    # Handle bare OpenAI symbol or client.<resource>.<method>
-    if not found and (parts[0] == "OpenAI" or clean_sym.startswith("client.")):
-        try:
-            openai_mod = importlib.import_module("openai")
-            client_cls = getattr(openai_mod, "OpenAI", None)
-            if client_cls:
-                if parts[0] == "OpenAI" and len(parts) == 1:
-                    curr = client_cls
-                    found = True
-                else:
-                    inst = client_cls(api_key="test-key")
-                    curr = inst
-                    found = True
-                    for p in parts[1:]:
-                        if hasattr(curr, p):
-                            curr = getattr(curr, p)
-                        else:
-                            found = False
-                            break
-        except Exception:
-            found = False
+    # Handle bare OpenAI / Client symbol or client.<resource>.<method>
+    if not found and (parts[0] in ("OpenAI", "Client") or clean_sym.startswith("client.")):
+        for sdk_name in sdk_modules:
+            try:
+                sdk_mod = importlib.import_module(sdk_name)
+                client_cls = getattr(sdk_mod, "OpenAI", None) or getattr(sdk_mod, "Client", None)
+                if client_cls:
+                    if parts[0] in ("OpenAI", "Client") and len(parts) == 1:
+                        curr = client_cls
+                        found = True
+                    else:
+                        inst = client_cls(api_key="test-key")
+                        curr = inst
+                        found = True
+                        for p in parts[1:]:
+                            if hasattr(curr, p):
+                                curr = getattr(curr, p)
+                            else:
+                                found = False
+                                break
+                if found:
+                    break
+            except Exception:
+                found = False
 
     sig_str = None
     if found and curr is not None and callable(curr):
@@ -198,7 +216,11 @@ def ground_rules_against_sdk(
 ) -> list[MigrationRule]:
     """Ground rules using importlib + inspect.signature against target SDK in /opt/venv-new."""
     rules_payload = [
-        {"rule_id": r.rule_id, "replacement_symbol": r.replacement_symbol}
+        {
+            "rule_id": r.rule_id,
+            "target_symbol": r.target_symbol,
+            "replacement_symbol": r.replacement_symbol,
+        }
         for r in rules
     ]
     payload_str = json.dumps(rules_payload)

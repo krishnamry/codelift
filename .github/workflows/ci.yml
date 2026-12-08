@@ -27,10 +27,10 @@ jobs:
           pip install -e .
 
       - name: Compile-check all source modules
-        run: python -m py_compile src/*.py
+        run: python -m py_compile codelift/*.py
 
       - name: Verify CLI entrypoint
-        run: python -m src.main --help
+        run: python -m codelift.main --help
 
       - name: Run unit & integration tests
         run: python -m unittest discover -s tests -v
@@ -61,8 +61,8 @@ jobs:
         run: |
           python - <<'EOF'
           from pathlib import Path
-          from src.sandbox import DockerSandbox
-          from src.phase4_verify import parse_pytest_failures
+          from codelift.sandbox import DockerSandbox
+          from codelift.phase4_verify import parse_pytest_failures
 
           repo = Path("benchmark_repo").resolve()
           with DockerSandbox(repo) as sb:
@@ -84,15 +84,27 @@ jobs:
               code_py, out_py = sb.exec(["/opt/venv-new/bin/pyright", "--version"])
               print("Pyright version:", out_py.strip())
               assert code_py == 0
+
+              # Verify timeout enforcement (exit code 124)
+              res_to = sb.run(["python", "-c", "import time; time.sleep(10)"], env="new", timeout=1)
+              assert res_to.exit_code == 124, f"Expected timeout 124, got {res_to.exit_code}"
+
+              # Verify pytest-json-report in both venvs
+              res_jr = sb.run(
+                  ["pytest", "--json-report", "--json-report-file=/tmp/r.json", "--tb=no", "-q"],
+                  env="old",
+                  timeout=30,
+              )
+              assert res_jr.exit_code == 1
           EOF
 
       - name: Verify Phase 2 Impact & SCC Grouping in Docker
         run: |
           python - <<'EOF'
           from pathlib import Path
-          from src.state import AgentState, MigrationRule
-          from src.sandbox import DockerSandbox
-          from src.phase2_impact import run_phase2
+          from codelift.state import AgentState, MigrationRule
+          from codelift.sandbox import DockerSandbox
+          from codelift.phase2_impact import run_phase2
 
           repo = Path("benchmark_repo").resolve()
           state = AgentState(

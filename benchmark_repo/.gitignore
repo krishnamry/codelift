@@ -2,4 +2,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .coverage
+.pytest_baseline.json
+.pytest_report.json
+.cov.json
+pyrightconfig.json
 audit_report.md

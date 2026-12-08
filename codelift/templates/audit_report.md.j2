@@ -1,0 +1,38 @@
+# API Migration Audit Report
+
+**Target SDK:** `{{ target_sdk }}`  
+**Generated At:** {{ generated_at }}  
+**Overall Status:** **{{ status }}**
+
+---
+
+## 1. Migration Scorecard
+
+| Metric | Result |
+| :--- | :--- |
+| **Total Files Migrated** | `{{ scorecard.files_migrated }}` |
+| **Codemod vs. LLM Split** | `{{ scorecard.codemod_count }}` Codemod / `{{ scorecard.llm_count }}` LLM ({{ scorecard.codemod_percent }}% Deterministic @ ₹0) |
+| **Pass@1 vs. Pass@3** | `{{ scorecard.pass_at_1 }}` Pass@1 / `{{ scorecard.pass_at_3 }}` Pass@3 |
+| **Regressions Introduced** | **`{{ scorecard.regressions }}`** |
+| **Baseline Pre-Existing Failures Ignored** | `{{ scorecard.baseline_ignored }}` |
+| **Total LLM Tokens** | `{{ scorecard.total_tokens_in }}` in / `{{ scorecard.total_tokens_out }}` out |
+| **Total Cost** | **${{ "%.5f"|format(scorecard.total_cost_usd) }}** |
+| **Wall-Clock Execution Time** | `{{ "%.2f"|format(scorecard.elapsed_seconds) }}s` |
+
+---
+
+## 2. File Risk & Verification Table
+
+| File Batch | Patch Method | Retries | Confidence Score | Audit Notes / Review Reasons |
+| :--- | :---: | :---: | :---: | :--- |
+{% for row in file_risk_rows %}
+| `{{ row.files }}` | `{{ row.patch_method }}` | `{{ row.retries }}` | {{ row.confidence_badge }} | {{ row.review_reasons }} |
+{% endfor %}
+
+---
+
+## 3. Unified Git Diff (`pre-migration-baseline..HEAD`)
+
+```diff
+{{ unified_diff }}
+```

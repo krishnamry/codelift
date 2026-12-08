@@ -1,0 +1,9 @@
+{
+  "pythonPath": "/opt/venv-new/bin/python",
+  "typeCheckingMode": "basic",
+  "exclude": [
+    "**/__pycache__",
+    ".pytest_cache",
+    ".venv"
+  ]
+}

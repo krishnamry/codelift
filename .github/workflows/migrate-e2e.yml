@@ -16,6 +16,9 @@ jobs:
   e2e-migration:
     name: Full 4-Phase E2E Migration Run
     runs-on: ubuntu-latest
+    env:
+      TARGET_REPO: ${{ github.event.inputs.repo_path }}
+      TARGET_SDK: ${{ github.event.inputs.target_sdk }}
 
     steps:
       - name: Checkout repository
@@ -43,15 +46,25 @@ jobs:
             echo "ERROR: OPENROUTER_API_KEY secret is not configured in GitHub repository secrets."
             exit 1
           fi
-          python -m src.main \
-            --repo-path "${{ github.event.inputs.repo_path }}" \
-            --target-sdk "${{ github.event.inputs.target_sdk }}"
+          python -m codelift.main \
+            --repo-path "$TARGET_REPO" \
+            --target-sdk "$TARGET_SDK"
 
       - name: Verify audit report and zero regressions
         run: |
           python - <<'EOF'
-          from src.state import load_checkpoint
-          state = load_checkpoint(4)
+          import os
+          from pathlib import Path
+          from codelift.state import get_repo_cache_dir, load_checkpoint
+
+          repo_path = Path(os.environ["TARGET_REPO"])
+          resolved_repo = repo_path.resolve()
+          cache_dir = get_repo_cache_dir(Path.cwd(), resolved_repo)
+          if not (cache_dir / "state_phase4.json").exists() and repo_path != Path("benchmark_repo"):
+              migrated_repo = (repo_path.parent / f"migrated_{resolved_repo.name}").resolve()
+              cache_dir = get_repo_cache_dir(Path.cwd(), migrated_repo)
+
+          state = load_checkpoint(4, base_dir=cache_dir)
           failed = [b for b in state.batches if b.status == "failed"]
           assert not failed, f"Migration had failed batches: {failed}"
           legacy = [b for b in state.batches if "app/legacy.py" in b.files]
@@ -66,4 +79,4 @@ jobs:
           name: migration-audit-artifacts
           path: |
             .agent_cache/
-            ${{ github.event.inputs.repo_path }}/audit_report.md
+            ${{ env.TARGET_REPO }}/audit_report.md
