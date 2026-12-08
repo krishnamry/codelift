@@ -2,7 +2,9 @@
 
 import ast
 import json
+import logging
 from pathlib import Path
+import re
 from typing import Any, Optional
 import networkx as nx
 
@@ -16,12 +18,15 @@ from codelift.state import (
     save_checkpoint,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def ensure_pyright_config(repo_path: Path | str) -> Path:
     """Ensure a minimal pyrightconfig.json pointing to /opt/venv-new with basic mode."""
     repo = Path(repo_path)
     cfg_path = repo / "pyrightconfig.json"
     if not cfg_path.exists():
+        repo.mkdir(parents=True, exist_ok=True)
         config: dict[str, Any] = {
             "pythonPath": "/opt/venv-new/bin/python",
             "typeCheckingMode": "basic",
@@ -66,13 +71,16 @@ def run_pyright_oracle(
     diagnostics_by_file: dict[str, list[dict[str, Any]]] = {}
     try:
         if not isinstance(output, str):
+            logger.warning("Pyright output was not text (exit code %s).", exit_code)
             return False, {}
         # Pyright may print some banners; locate JSON object start
         json_start = output.find("{")
         if json_start == -1:
+            logger.warning("Pyright output did not contain JSON (exit code %s).", exit_code)
             return False, {}
         data, _ = json.JSONDecoder().raw_decode(output, json_start)
         if not isinstance(data, dict):
+            logger.warning("Pyright output did not contain a JSON object (exit code %s).", exit_code)
             return False, {}
         raw_general = data.get("generalDiagnostics")
         has_valid_diags = isinstance(raw_general, list) and len(raw_general) > 0
@@ -83,7 +91,8 @@ def run_pyright_oracle(
             file_path = diag.get("file", "")
             rel_path = _normalize_repo_rel_path(file_path, repo)
             diagnostics_by_file.setdefault(rel_path, []).append(diag)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Failed to parse Pyright output (exit code %s): %s", exit_code, exc)
         return False, {}
 
     return True, diagnostics_by_file
@@ -134,6 +143,13 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
         self.module_globals: list[str] = []
         self.call_sites: list[CallSite] = []
         self.scope_stack: list[tuple[str, int, int]] = []  # (name, start_line, end_line)
+        self.matched_sdk_scopes: set[tuple[str, int, int]] = set()
+        self.pending_subscripts: list[tuple[tuple[str, int, int], CallSite]] = []
+
+    def _current_scope_key(self) -> tuple[str, int, int]:
+        if self.scope_stack:
+            return self.scope_stack[-1]
+        return ("<module>", 0, len(self.lines))
 
     def visit_Import(self, node: ast.Import) -> None:
         stmt = ast.get_source_segment(self.source_code, node) or f"import {node.names[0].name}"
@@ -186,6 +202,7 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
                 matched_rule_ids.append(r.rule_id)
 
         if matched_rule_ids:
+            self.matched_sdk_scopes.add(self._current_scope_key())
             if self.scope_stack:
                 scope_name, start_line, end_line = self.scope_stack[-1]
             else:
@@ -209,6 +226,41 @@ class ASTCallSiteVisitor(ast.NodeVisitor):
                     matched_rule_ids=list(set(matched_rule_ids)),
                 )
             )
+
+    def visit_Subscript(self, node: ast.Subscript) -> None:
+        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            key = node.slice.value
+            matched_rule_ids = [
+                rule.rule_id
+                for rule in self.rules
+                if rule.change_type == "return_type_change"
+                and key in re.findall(r"""['"]([^'"]+)['"]""", rule.old_pattern)
+            ]
+            if matched_rule_ids:
+                scope_key = self._current_scope_key()
+                if self.scope_stack:
+                    scope_name, start_line, end_line = self.scope_stack[-1]
+                else:
+                    scope_name = "<module>"
+                    start_line = node.lineno
+                    end_line = getattr(node, "end_lineno", node.lineno)
+                self.pending_subscripts.append(
+                    (
+                        scope_key,
+                        CallSite(
+                            file_path=self.file_path,
+                            symbol=ast.get_source_segment(self.source_code, node) or "",
+                            enclosing_scope=scope_name,
+                            start_line=start_line,
+                            end_line=end_line,
+                            source_snippet="\n".join(
+                                self.lines[max(0, start_line - 1):min(len(self.lines), end_line)]
+                            ),
+                            matched_rule_ids=matched_rule_ids,
+                        ),
+                    )
+                )
+        self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         func_name = _get_node_attribute_name(node.func)
@@ -251,6 +303,11 @@ def analyze_file(
                 visitor.module_globals.append(seg.strip())
 
     visitor.visit(tree)
+    visitor.call_sites.extend(
+        site
+        for scope_key, site in visitor.pending_subscripts
+        if scope_key in visitor.matched_sdk_scopes
+    )
 
     # Deduplicate call sites by (file_path, enclosing_scope, start_line, end_line)
     deduped: dict[tuple[str, str, int, int], CallSite] = {}
@@ -329,6 +386,8 @@ def build_dependency_graph(repo_root: Path, file_paths: list[str]) -> nx.DiGraph
     for fp in file_paths:
         p = Path(fp)
         dotted = ".".join(p.with_suffix("").parts)
+        if p.name == "__init__.py":
+            dotted = ".".join(p.parent.parts)
         module_to_file[dotted] = fp
         if dotted.endswith(".__init__"):
             pkg = dotted[: -len(".__init__")]

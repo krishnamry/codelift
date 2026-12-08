@@ -444,13 +444,13 @@ def run_phase_3_ui(
         f"[bold white]LibCST Codemod Files:[/bold white] [bold green]{codemod_count} (@ ₹0 cost)[/bold green]  |  "
         f"[bold white]LLM Patched Files:[/bold white] [bold cyan]{llm_count}[/bold cyan]  |  "
         f"[bold white]Tokens Accrued:[/bold white] {state.total_tokens_in + state.total_tokens_out:,} ({state.total_tokens_in:,} in, {state.total_tokens_out:,} out)  |  "
-        f"[bold white]Total Cost:[/bold white] [bold green]${state.total_cost_usd:.4f}[/bold green] (approx ₹{state.total_cost_usd * 86.5:.2f})",
+        f"[bold white]Total Cost (fallback is estimated):[/bold white] [bold green]${state.total_cost_usd:.4f}[/bold green] (approx ₹{state.total_cost_usd * 86.5:.2f})",
         border_style="green",
         title="[bold green]Phase 3 Cost & Engine Telemetry[/bold green]",
     )
     console.print(cost_panel)
     console.print(
-        "[bold green]✔ Phase 3 Complete: All batches patched, validated via fast gates, and committed.[/bold green]\n"
+        "[bold green]✔ Phase 3 Complete: All batches patched and validated via fast gates.[/bold green]\n"
     )
     return state
 
@@ -594,7 +594,7 @@ def render_audit_ui(
         f"({scorecard['total_tokens_in']:,} in, {scorecard['total_tokens_out']:,} out)",
     )
     score_table.add_row(
-        "Total Migration Cost",
+        "Total Migration Cost (fallback is estimated)",
         f"[bold green]${scorecard['total_cost_usd']:.4f} USD[/bold green] (approx ₹{scorecard['total_cost_usd'] * 86.5:.2f})",
         "< $0.05 per repository",
     )

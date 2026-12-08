@@ -2,9 +2,11 @@
 
 from dataclasses import dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import Any, Optional
@@ -21,6 +23,8 @@ class ExecResult:
     exit_code: int
     stdout: str
     stderr: str
+
+logger = logging.getLogger(__name__)
 
 
 class DockerSandbox:
@@ -66,6 +70,7 @@ class DockerSandbox:
             self.container = None
             self.mode = "local_fallback"
             self.start_error = f"{type(exc).__name__}: {exc}"
+            logger.error("Docker sandbox failed to start; using local fallback: %s", exc)
 
     def run(
         self,
@@ -91,7 +96,10 @@ class DockerSandbox:
         for idx, arg in enumerate(cmd):
             if idx == 0 and arg.startswith(("/opt/venv-old/bin/", "/opt/venv-new/bin/")):
                 tool = Path(arg).name
-                if tool == "pytest":
+                resolved_tool = shutil.which(tool)
+                if resolved_tool:
+                    host_cmd.append(resolved_tool)
+                elif tool == "pytest":
                     host_cmd.extend([sys.executable, "-m", "pytest"])
                 else:
                     host_cmd.append(tool)
@@ -100,11 +108,7 @@ class DockerSandbox:
             else:
                 host_cmd.append(arg.replace("/workspace/", f"{self.repo_path}/"))
 
-        host_cwd = str(self.repo_path)
-        if workdir.startswith("/workspace/"):
-            candidate_cwd = self.repo_path / workdir[len("/workspace/"):]
-            if candidate_cwd.is_dir():
-                host_cwd = str(candidate_cwd)
+        host_cwd = workdir.replace("/workspace", str(self.repo_path))
 
         try:
             proc = subprocess.run(
@@ -144,7 +148,7 @@ class DockerSandbox:
                 self.container.stop(timeout=2)
                 self.container.remove()
             except Exception:
-                pass
+                logger.exception("Failed to stop or remove the Docker sandbox container.")
             self.container = None
 
     def __enter__(self) -> "DockerSandbox":
@@ -217,7 +221,12 @@ def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentS
     """Run baseline pytest via pytest-json-report on /opt/venv-old and tag git pre-migration-baseline."""
     report_rel = ".agent_cache/baseline.json"
     cache_dir = repo_root / ".agent_cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    if repo_root.is_dir():
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            logger.exception("Unable to create baseline cache directory %s.", cache_dir)
+            return state
     report_path = repo_root / report_rel
     report_path.unlink(missing_ok=True)
     cmd = [
@@ -259,8 +268,22 @@ def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentS
 
     # Ensure target repo is git-initialized and has git identity, then tag pre-migration-baseline
     try:
-        if not (repo_root / ".git").exists():
+        git_root_result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if git_root_result.returncode == 0:
+            git_root = Path(git_root_result.stdout.strip()).resolve()
+        elif os.getenv("CODELIFT_AUTO_COMMIT") == "1":
             subprocess.run(["git", "init"], cwd=str(repo_root), check=True, capture_output=True)
+            git_root = repo_root.resolve()
+        else:
+            logger.warning(
+                "No Git repository found; baseline tag was skipped. Set CODELIFT_AUTO_COMMIT=1 to initialize and commit."
+            )
+            return state
 
         name_chk = subprocess.run(["git", "config", "user.name"], cwd=str(repo_root), capture_output=True, text=True)
         if name_chk.returncode != 0 or not name_chk.stdout.strip():
@@ -270,18 +293,35 @@ def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentS
             subprocess.run(["git", "config", "user.email", "agent@migration.ai"], cwd=str(repo_root), check=True, capture_output=True)
 
         head_chk = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], cwd=str(repo_root), capture_output=True)
-        if head_chk.returncode != 0:
+        if head_chk.returncode != 0 and os.getenv("CODELIFT_AUTO_COMMIT") == "1":
             subprocess.run(["git", "add", "."], cwd=str(repo_root), check=True, capture_output=True)
             subprocess.run(["git", "reset", "--", ".agent_cache"], cwd=str(repo_root), capture_output=True)
             subprocess.run(["git", "commit", "-m", "chore: initial pre-migration baseline"], cwd=str(repo_root), check=True, capture_output=True)
+            logger.warning("Created initial baseline commit because CODELIFT_AUTO_COMMIT=1.")
+            git_root = repo_root.resolve()
+        elif head_chk.returncode != 0:
+            logger.warning(
+                "No Git repository found; baseline tag was skipped. Set CODELIFT_AUTO_COMMIT=1 to initialize and commit."
+            )
+            return state
 
-        subprocess.run(
-            ["git", "tag", "-f", "pre-migration-baseline"],
-            cwd=str(repo_root),
+        tag_check = subprocess.run(
+            ["git", "tag", "--list", "pre-migration-baseline"],
+            cwd=str(git_root),
             check=True,
             capture_output=True,
+            text=True,
         )
+        if tag_check.stdout.strip():
+            logger.warning("Git tag pre-migration-baseline already exists; reusing it.")
+        else:
+            subprocess.run(
+                ["git", "tag", "pre-migration-baseline"],
+                cwd=str(git_root),
+                check=True,
+                capture_output=True,
+            )
     except Exception:
-        pass
+        logger.exception("Failed to create or reuse the pre-migration Git baseline.")
 
     return state

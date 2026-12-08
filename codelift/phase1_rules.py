@@ -1,11 +1,15 @@
 """Phase 1: Changelog Ingestion & SDK Grounding."""
 
 import json
+import logging
 from pathlib import Path
+import re
 from typing import Any, Optional
 
 from codelift.llm import LLMRouter
 from codelift.state import AgentState, MigrationRule, save_checkpoint
+
+logger = logging.getLogger(__name__)
 
 EXTRACTION_SYSTEM_PROMPT = """You are an expert compiler and SDK migration engineer.
 Your task is to parse SDK migration documentation into structured, machine-executable migration rules.
@@ -156,20 +160,29 @@ def extract_rules_from_changelog(
     if state is not None:
         router.track(state, resp)
 
-    try:
-        data = json.loads(resp.content)
-        raw_rules = data.get("rules", [])
-    except Exception:
-        content = resp.content.strip()
-        if content.startswith("```json"):
-            content = content[7:]
-        if content.endswith("```"):
-            content = content[:-3]
-        data = json.loads(content)
-        raw_rules = data.get("rules", [])
+    content = re.sub(r"```[A-Za-z0-9_-]*\s*", "", resp.content).strip()
+    data = json.loads(content)
+    raw_rules = data.get("rules", [])
+    if not isinstance(raw_rules, list):
+        logger.warning("Skipping migration rules: expected a list, received %s.", type(raw_rules).__name__)
+        return []
 
     rules: list[MigrationRule] = []
-    for r in raw_rules:
+    for index, r in enumerate(raw_rules):
+        if not isinstance(r, dict):
+            logger.warning("Skipping invalid migration rule at index %s: expected an object.", index)
+            continue
+        if not r.get("rule_id") or not r.get("target_symbol"):
+            logger.warning("Skipping invalid migration rule at index %s: missing rule_id or target_symbol.", index)
+            continue
+        if r.get("change_type") not in {"rename", "signature_change", "return_type_change", "removed"}:
+            logger.warning(
+                "Skipping invalid migration rule %s: unsupported change_type %r.",
+                r.get("rule_id"),
+                r.get("change_type"),
+            )
+            continue
+
         # Enforce deterministic constraint strictly
         repl_sym = r.get("replacement_symbol")
         is_det = (
@@ -177,17 +190,21 @@ def extract_rules_from_changelog(
             and bool(repl_sym)
             and bool(r.get("is_deterministic", False))
         )
-        rule = MigrationRule(
-            rule_id=r["rule_id"],
-            target_symbol=r["target_symbol"],
-            replacement_symbol=repl_sym,
-            change_type=r["change_type"],
-            old_pattern=r.get("old_pattern") or r["target_symbol"],
-            new_pattern=r.get("new_pattern") or repl_sym or "",
-            notes=r.get("notes") or "",
-            is_deterministic=is_det,
-            verified_against_sdk=False,
-        )
+        try:
+            rule = MigrationRule(
+                rule_id=r["rule_id"],
+                target_symbol=r["target_symbol"],
+                replacement_symbol=repl_sym,
+                change_type=r["change_type"],
+                old_pattern=r.get("old_pattern") or r["target_symbol"],
+                new_pattern=r.get("new_pattern") or repl_sym or "",
+                notes=r.get("notes") or "",
+                is_deterministic=is_det,
+                verified_against_sdk=False,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.warning("Skipping invalid migration rule at index %s: %s", index, exc)
+            continue
         rules.append(rule)
 
     return rules
@@ -221,9 +238,10 @@ def ground_rules_against_sdk(
                 if verified and sig:
                     r.notes = f"{r.notes} [SDK signature: {sig}]".strip()
                 elif not verified and r.replacement_symbol:
+                    r.is_deterministic = False
                     r.notes = f"{r.notes} [Mismatch: symbol not found in target SDK]".strip()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to parse SDK grounding output: %s", exc)
 
     return rules
 

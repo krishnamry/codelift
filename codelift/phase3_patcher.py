@@ -2,6 +2,8 @@
 
 import ast
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -19,6 +21,8 @@ from codelift.state import (
     resolve_cache_dir,
     save_checkpoint,
 )
+
+logger = logging.getLogger(__name__)
 
 # Strict Search/Replace block regex (supports empty REPLACE blocks)
 SEARCH_REPLACE_PATTERN = re.compile(
@@ -126,8 +130,8 @@ def apply_narrow_codemod(
         modified_tree = cst_tree.visit(transformer)
         if transformer.transformed:
             return True, modified_tree.code
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Unable to apply deterministic codemod: %s", exc)
     return False, source_code
 
 
@@ -467,13 +471,12 @@ def patch_file(
     applied_count = 0
 
     if not matches:
-        # Only accept a full-file python block fallback if it contains real code (not a comment stub)
         if "```python" in resp.content:
-            extracted = resp.content.split("```python")[1].split("```")[0].strip()
-            tree = ast.parse(extracted)
-            if tree.body and len(extracted.splitlines()) >= max(1, len(current_code.splitlines()) // 2):
-                patched_code = extracted
-                applied_count += 1
+            for batch in state.batches:
+                if file_path in batch.files:
+                    batch.review_reasons.append(
+                        f"LLM returned full-file code for {file_path}; manual review required."
+                    )
     else:
         for search_block, replace_block in matches:
             replace_block = replace_block or ""
@@ -504,9 +507,13 @@ def patch_file(
                     s2, patched_code, _ = apply_search_replace_patch(patched_code, s_b, r_b)
                     if s2:
                         applied_count += 1
-                        break
 
     if applied_count == 0:
+        if transformed:
+            ast.parse(current_code)
+            final_code = _normalize_newlines(current_code, newline_style)
+            full_path.write_bytes(final_code.encode("utf-8"))
+            return "hybrid", final_code
         return "failed", current_code
 
     # Fast gate: syntax check
@@ -660,9 +667,13 @@ def run_phase3(
     repo_root = Path(base_dir) / state.repo_path
 
     sdk_roots = {r.target_symbol.split(".")[0] for r in state.rules if r.target_symbol}
+    target_sdk_root = re.split(r"[<=>!~\s]", state.target_sdk, maxsplit=1)[0].strip()
+    if target_sdk_root:
+        sdk_roots.add(target_sdk_root)
 
     for batch in state.batches:
         batch_methods = set()
+        file_failed = False
         for fp in batch.files:
             ctx = state.file_contexts.get(
                 fp,
@@ -677,8 +688,21 @@ def run_phase3(
             if not ctx.call_sites and not has_sdk_import_or_global:
                 continue
 
-            method, _ = patch_file(fp, repo_root, ctx, state, router, base_dir=base_dir)
+            file_path = repo_root / fp
+            original_code = file_path.read_text(encoding="utf-8")
+            try:
+                method, _ = patch_file(fp, repo_root, ctx, state, router, base_dir=base_dir)
+            except SyntaxError as exc:
+                file_path.write_text(original_code, encoding="utf-8")
+                batch.status = "failed"
+                batch.review_reasons.append(f"Invalid syntax while patching {fp}: {exc}")
+                file_failed = True
+                continue
             batch_methods.add(method)
+
+        if file_failed:
+            batch.status = "failed"
+            continue
 
         if "hybrid" in batch_methods or ("llm" in batch_methods and "codemod" in batch_methods):
             batch.patch_method = "hybrid"
@@ -699,22 +723,32 @@ def run_phase3(
         # Per-Batch Fast Gate: in-memory ast.parse + pyright on batch files
         run_pyright_fast_gate(batch, repo_root, state, exec_fn, router)
 
-        # Commit each syntax- and type-clean batch
-        try:
-            subprocess.run(
-                ["git", "add"] + batch.files,
-                cwd=str(repo_root),
-                check=True,
-                capture_output=True,
+        type_gate_passed = batch.status == "type_checked"
+        if not type_gate_passed:
+            batch.review_reasons.append("Batch did not pass the Phase 3 type gate.")
+
+        if os.getenv("CODELIFT_AUTO_COMMIT") == "1":
+            commit_prefix = "migrate" if type_gate_passed else "wip"
+            try:
+                subprocess.run(
+                    ["git", "add"] + batch.files,
+                    cwd=str(repo_root),
+                    check=True,
+                    capture_output=True,
+                )
+                subprocess.run(
+                    ["git", "commit", "-m", f"{commit_prefix}: batch {batch.batch_id}"],
+                    cwd=str(repo_root),
+                    check=True,
+                    capture_output=True,
+                )
+            except Exception:
+                logger.exception("Automatic commit failed for Phase 3 batch %s.", batch.batch_id)
+        else:
+            logger.warning(
+                "Automatic commit skipped for Phase 3 batch %s; set CODELIFT_AUTO_COMMIT=1 to enable.",
+                batch.batch_id,
             )
-            subprocess.run(
-                ["git", "commit", "-m", f"migrate: batch {batch.batch_id}"],
-                cwd=str(repo_root),
-                check=True,
-                capture_output=True,
-            )
-        except Exception:
-            pass
 
     save_checkpoint(state, 3, base_dir=base_dir)
     return state

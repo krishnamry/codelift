@@ -1,11 +1,14 @@
 """Core Data Contracts for Hybrid API Migration Agent."""
 
 import hashlib
+import json
+import logging
 from pathlib import Path
+import subprocess
 from typing import Literal
 from pydantic import BaseModel, Field
 
-
+logger = logging.getLogger(__name__)
 class MigrationRule(BaseModel):
     rule_id: str
     target_symbol: str
@@ -92,11 +95,30 @@ def get_repo_cache_dir(base_dir: Path | str, repo_root: Path | str) -> Path:
 
 def save_checkpoint(state: AgentState, phase: int, base_dir: Path | str = ".") -> Path:
     """Save the agent state checkpoint to .agent_cache/state_phase{phase}.json."""
-    cache_dir = resolve_cache_dir(base_dir)
+    base_path = Path(base_dir)
+    if base_path.name == ".agent_cache" or base_path.parent.name == ".agent_cache":
+        cache_dir = resolve_cache_dir(base_path)
+    else:
+        cache_dir = get_repo_cache_dir(base_path, state.repo_path)
     cache_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_file = cache_dir / f"state_phase{phase}.json"
+    checkpoint_data = state.model_dump(mode="json")
+    repo_root = Path(base_dir) / state.repo_path
+    if repo_root.is_dir():
+        commit_result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+        )
+        if commit_result.returncode == 0:
+            checkpoint_data["_phase_commit"] = commit_result.stdout.strip()
+        else:
+            logger.warning("Unable to record Git commit for phase %s: %s", phase, commit_result.stderr.strip())
+    else:
+        logger.warning("Unable to record Git commit for phase %s: repository path does not exist.", phase)
     with open(checkpoint_file, "w", encoding="utf-8") as f:
-        f.write(state.model_dump_json(indent=2))
+        json.dump(checkpoint_data, f, indent=2)
     return checkpoint_file
 
 
@@ -104,7 +126,68 @@ def load_checkpoint(phase: int, base_dir: Path | str = ".") -> AgentState:
     """Load the agent state checkpoint from .agent_cache/state_phase{phase}.json."""
     cache_dir = resolve_cache_dir(base_dir)
     checkpoint_file = cache_dir / f"state_phase{phase}.json"
+    if not checkpoint_file.exists() and Path(base_dir).name != ".agent_cache":
+        candidates = sorted(cache_dir.glob(f"*/state_phase{phase}.json"))
+        if len(candidates) == 1:
+            checkpoint_file = candidates[0]
+    return _load_checkpoint_file(checkpoint_file, phase, base_dir)
+
+
+def load_checkpoint_for_repo(
+    phase: int,
+    repo_path: Path | str,
+    base_dir: Path | str = ".",
+) -> AgentState:
+    """Load a repository-scoped checkpoint, falling back to the legacy cache location."""
+    checkpoint_file = get_repo_cache_dir(base_dir, repo_path) / f"state_phase{phase}.json"
+    if not checkpoint_file.exists():
+        legacy_checkpoint = Path(base_dir) / ".agent_cache" / f"state_phase{phase}.json"
+        if not legacy_checkpoint.exists():
+            raise FileNotFoundError(f"Checkpoint for phase {phase} does not exist at {checkpoint_file}")
+        state = _load_checkpoint_file(legacy_checkpoint, phase, base_dir)
+        expected_repo = (Path(base_dir) / repo_path).resolve()
+        actual_repo = (Path(base_dir) / state.repo_path).resolve()
+        if expected_repo != actual_repo:
+            raise ValueError(f"Legacy checkpoint belongs to a different repository: {legacy_checkpoint}")
+        return state
+    return _load_checkpoint_file(checkpoint_file, phase, base_dir)
+
+
+def _load_checkpoint_file(
+    checkpoint_file: Path,
+    phase: int,
+    base_dir: Path | str,
+) -> AgentState:
     if not checkpoint_file.exists():
         raise FileNotFoundError(f"Checkpoint for phase {phase} does not exist at {checkpoint_file}")
     with open(checkpoint_file, "r", encoding="utf-8") as f:
-        return AgentState.model_validate_json(f.read())
+        checkpoint_data = json.load(f)
+    phase_commit = checkpoint_data.pop("_phase_commit", None)
+    state = AgentState.model_validate(checkpoint_data)
+    if not phase_commit:
+        raise ValueError(f"Checkpoint for phase {phase} has no Git commit; refusing unsafe resume.")
+
+    repo_root = Path(base_dir) / state.repo_path
+    current_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo_root),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    status_output = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(repo_root),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    dirty_entries = [
+        line for line in status_output.splitlines()
+        if not line[3:].strip().startswith(".agent_cache/")
+    ]
+    if current_commit != phase_commit or dirty_entries:
+        raise ValueError(
+            f"working tree differs from phase {phase} checkpoint commit; refusing unsafe resume."
+        )
+    return state

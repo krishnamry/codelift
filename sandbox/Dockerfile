@@ -18,7 +18,7 @@ RUN python3 -m venv /opt/venv-old && \
 # Create and populate /opt/venv-new
 RUN python3 -m venv /opt/venv-new && \
     /opt/venv-new/bin/pip install --no-cache-dir --upgrade pip && \
-    /opt/venv-new/bin/pip install --no-cache-dir "openai>=1.0.0" pytest pytest-cov pytest-json-report click python-dotenv termcolor && \
+    /opt/venv-new/bin/pip install --no-cache-dir "openai==1.0.0" pytest pytest-cov pytest-json-report click python-dotenv termcolor && \
     ln -sf $(which pyright) /opt/venv-new/bin/pyright
 
 # Ensure read and execute permissions for arbitrary UID/GID
