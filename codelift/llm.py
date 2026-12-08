@@ -8,6 +8,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Literal
+from urllib.parse import urlsplit
 from pydantic import BaseModel
 import requests
 
@@ -54,6 +55,14 @@ def _retry_after_seconds(value: str) -> float | None:
             return max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
         except (TypeError, ValueError, OverflowError):
             return None
+
+
+def _url_has_host(url: str, host: str) -> bool:
+    try:
+        return urlsplit(url).hostname == host
+    except ValueError:
+        return False
+
 
 def _load_dotenv_if_present() -> None:
     """Load KEY=VALUE pairs from local .env files without overwriting existing env vars."""
@@ -148,11 +157,11 @@ class LLMRouter:
             resolved_base = base_url if base_url is not None else default_base
 
         if base_url is not None:
-            if "generativelanguage.googleapis.com" in resolved_base:
+            if _url_has_host(resolved_base, "generativelanguage.googleapis.com"):
                 self.provider = "gemini"
-            elif "openrouter.ai" in resolved_base:
+            elif _url_has_host(resolved_base, "openrouter.ai"):
                 self.provider = "openrouter"
-            elif "api.openai.com" in resolved_base:
+            elif _url_has_host(resolved_base, "api.openai.com"):
                 self.provider = "openai"
 
         self.base_url = resolved_base.rstrip("/")
@@ -162,7 +171,9 @@ class LLMRouter:
 
     @property
     def is_gemini(self) -> bool:
-        return self.provider == "gemini" or "generativelanguage.googleapis.com" in self.base_url
+        return self.provider == "gemini" or _url_has_host(
+            self.base_url, "generativelanguage.googleapis.com"
+        )
 
     def _resolve_model(self, model_tier: Literal["flash", "pro"]) -> str:
         if self.provider == "gemini":
