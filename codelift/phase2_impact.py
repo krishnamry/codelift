@@ -432,7 +432,7 @@ def build_dependency_graph(repo_root: Path, file_paths: list[str]) -> nx.DiGraph
                     if target_file and target_file != fp:
                         G.add_edge(fp, target_file)
         except Exception:
-            pass
+            logger.warning("Could not parse imports for dependency graph", exc_info=True)
 
     return G
 

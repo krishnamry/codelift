@@ -376,6 +376,15 @@ def _record_learned_fixes(
     )
 
 
+def _normalize_traceback_path(path: str) -> Optional[str]:
+    """Strip only literal leading "./" segments; reject absolute or parent-escaping paths."""
+    while path.startswith("./"):
+        path = path[2:]
+    if not path or path.startswith("/") or ".." in path.split("/"):
+        return None
+    return path
+
+
 def run_phase4(
     state: AgentState,
     exec_fn: Any,
@@ -435,6 +444,12 @@ def run_phase4(
                     candidate = match.group(1)
                     if (not known_files or candidate in known_files) and not _is_test_file(candidate):
                         failing_file = candidate
+            # pytest --tb=short prints "app/x.py:12: in func" (no File "..." prefix)
+            m_short = re.match(r"\s*([a-zA-Z0-9_./-]+\.py):\d+: ", line)
+            if m_short:
+                candidate = _normalize_traceback_path(m_short.group(1))
+                if candidate and (not known_files or candidate in known_files) and not _is_test_file(candidate):
+                    failing_file = candidate
             m_abs = re.search(r'File "([^"]+\.py)"', line)
             if m_abs:
                 try:
@@ -554,6 +569,8 @@ def run_phase4(
         response_content = resp.content if isinstance(resp.content, str) else ""
         patches = SEARCH_REPLACE_PATTERN.findall(response_content)
         modified_files = []
+        # Snapshot pre-heal contents so rollback never depends on git commits existing
+        file_snapshots = {caller_path: caller_code, callee_path: callee_code}
         retry_applied_fixes: list[tuple[str, str, str]] = []
         for s_b, r_b in patches:
             matches_caller = s_b in caller_code
@@ -599,17 +616,15 @@ def run_phase4(
         # Anti-Regression Rollback: If failures increased, roll back modified files
         if not current_new_failures < new_failures and modified_files:
             try:
-                subprocess.run(
-                    ["git", "checkout", "--"] + modified_files,
-                    cwd=str(repo_root),
-                    check=True,
-                    capture_output=True,
-                )
+                for mf in dict.fromkeys(modified_files):
+                    if mf in file_snapshots:
+                        (repo_root / mf).write_text(file_snapshots[mf], encoding="utf-8")
                 target_batch.review_reasons.append(
                     f"Rollback triggered: retry {target_batch.retries} introduced regression"
                 )
             except Exception:
-                pass
+                logger.exception("Rollback of self-healing patch failed for %s", modified_files)
+                target_batch.review_reasons.append("Rollback failed; manual review required.")
             output = prev_output
         else:
             new_failures = current_new_failures
@@ -632,7 +647,7 @@ def run_phase4(
                         capture_output=True,
                     )
                 except Exception:
-                    pass
+                    logger.warning("Could not commit self-healing patch", exc_info=True)
             if not new_failures and (exit_code == 0 or (bool(failures) and failures <= state.baseline_failed_tests)):
                 if pending_verified_fixes:
                     _record_learned_fixes(state, pending_verified_fixes, base_dir)

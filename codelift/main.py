@@ -9,6 +9,7 @@ Coordinates 4-Phase Deterministic + Agentic migration workflow:
 - Audit Report: Scorecard & Unified Git Diff Generation
 """
 
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -59,6 +60,8 @@ app = typer.Typer(
 )
 
 console = Console(highlight=False)
+
+logger = logging.getLogger(__name__)
 
 
 def render_header(
@@ -650,7 +653,7 @@ def ensure_clean_git_tree(repo_root: Path, console: Console) -> None:
                 )
             )
     except Exception:
-        pass
+        logger.warning("Dirty-tree guard failed; repo may contain uncommitted changes", exc_info=True)
 
 
 def _validate_output_path(source_repo: Path, output_path: Path) -> None:

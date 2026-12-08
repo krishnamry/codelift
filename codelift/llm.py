@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -57,6 +58,9 @@ def _retry_after_seconds(value: str) -> float | None:
             return None
 
 
+logger = logging.getLogger(__name__)
+
+
 def _url_has_host(url: str, host: str) -> bool:
     try:
         return urlsplit(url).hostname == host
@@ -92,7 +96,7 @@ def _load_dotenv_if_present() -> None:
                 if key and key not in os.environ:
                     os.environ[key] = val
         except Exception:
-            pass
+            logger.warning("Could not read .env file", exc_info=True)
 
 
 class LLMResponse(BaseModel):

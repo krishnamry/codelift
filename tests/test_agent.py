@@ -2372,5 +2372,28 @@ class TestReliabilityAndSecurityFixes(unittest.TestCase):
                 self.assertNotIn("${{ github.event.inputs.", run_block.split("- name:")[0])
 
 
+class TestReviewRound2Fixes(unittest.TestCase):
+    def test_short_traceback_format_selects_failing_file(self):
+        import re
+
+        line = "app/client.py:12: in get_completion"
+        match = re.match(r"\s*([a-zA-Z0-9_./-]+\.py):\d+: ", line)
+        self.assertIsNotNone(match)
+        self.assertEqual(match.group(1), "app/client.py")
+
+    def test_scorecard_uses_repo_relative_paths(self):
+        src = (Path(__file__).resolve().parent.parent / "codelift" / "report.py").read_text()
+        self.assertIn('"--relative"', src)
+
+    def test_traceback_path_normalization(self):
+        from codelift.phase4_verify import _normalize_traceback_path as normalize
+
+        self.assertEqual(normalize("./app/client.py"), "app/client.py")
+        self.assertEqual(normalize(".hidden.py"), ".hidden.py")
+        self.assertEqual(normalize(".config/x.py"), ".config/x.py")
+        self.assertIsNone(normalize("../app/module.py"))
+        self.assertIsNone(normalize("/etc/x.py"))
+
+
 if __name__ == "__main__":
     unittest.main()
