@@ -255,7 +255,7 @@ def capture_baseline(state: AgentState, exec_fn: Any, repo_root: Path) -> AgentS
                 if c.get("outcome") == "failed" and c.get("nodeid"):
                     failed_nodeids.add(c["nodeid"])
         except Exception:
-            pass
+            logger.warning("Could not parse baseline test report", exc_info=True)
 
     if not failed_nodeids and exit_code != 0:
         for line in output.splitlines():

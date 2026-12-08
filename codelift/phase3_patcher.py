@@ -231,7 +231,7 @@ def _load_learned_fixes(
                     for item in raw:
                         _add(LearnedFix.model_validate(item))
             except Exception:
-                pass
+                logger.warning("Could not load learned fixes", exc_info=True)
 
     return combined
 
@@ -284,7 +284,7 @@ def get_git_style_examples(repo_path: str, target_symbol: str, max_chars: int = 
         if proc.returncode == 0 and proc.stdout and proc.stdout.strip():
             return proc.stdout[:max_chars]
     except Exception:
-        pass
+        logger.warning("Could not mine git history for style examples", exc_info=True)
     return ""
 
 

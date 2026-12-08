@@ -30,7 +30,7 @@ def compute_scorecard(state: AgentState, elapsed_seconds: float) -> dict[str, An
             else "HEAD~1..HEAD"
         )
         diff_result = subprocess.run(
-            ["git", "diff", "--name-only", reference],
+            ["git", "diff", "--relative", "--name-only", reference],
             cwd=str(repo_root),
             capture_output=True,
             text=True,
@@ -91,7 +91,7 @@ def compute_scorecard(state: AgentState, elapsed_seconds: float) -> dict[str, An
 
 
 def get_unified_diff(repo_root: Path) -> str:
-    """Extract unified git diff between pre-migration baseline and HEAD."""
+    """Extract unified git diff between the pre-migration baseline and working tree."""
     try:
         # Check if pre-migration-baseline tag exists
         tag_check = subprocess.run(
@@ -102,7 +102,7 @@ def get_unified_diff(repo_root: Path) -> str:
         )
         if "pre-migration-baseline" in tag_check.stdout:
             res = subprocess.run(
-                ["git", "diff", "pre-migration-baseline..HEAD"],
+                ["git", "diff", "pre-migration-baseline"],
                 cwd=str(repo_root),
                 capture_output=True,
                 text=True,
